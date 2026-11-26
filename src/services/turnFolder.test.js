@@ -276,6 +276,56 @@ describe("turn 文件夹存取", () => {
     expect(appCore.fixImageFileExt("a_1.png", "")).toBe("a_1.png");
   });
 
+  it("拆图历史：同一张切图在任务文件夹里只存一份，读回来原样", async () => {
+    const root = makeDir();
+    const original = png("split-source");
+    const piece = png("piece-a");
+    const record = (createdAt) => ({
+      createdAt,
+      fileStem: "qwen",
+      originalImage: original,
+      processImage: png("process"),
+      items: [{ image: piece }, { image: png("piece-b") }],
+      // subject 和 cluster 完全一样的切图也应该复用。
+      clusterItems: [{ image: piece }],
+    });
+    await appCore.saveSplitHistoryToLocalFolder(root, record(1));
+    await appCore.saveSplitHistoryToLocalFolder(root, record(2));
+
+    const splitRoot = root._dirs.get("split-history");
+    const shared = splitRoot._dirs.get(appCore.SPLIT_SHARED_DIR);
+    // original + process + piece-a + piece-b，两条记录共 4 个文件。
+    expect([...shared._files.keys()]).toHaveLength(4);
+    for (const [name, dir] of splitRoot._dirs) {
+      if (name === appCore.SPLIT_SHARED_DIR) continue;
+      expect([...dir._files.keys()]).toEqual(["manifest.json"]);
+    }
+
+    clearInputCache();
+    const loaded = await appCore.loadSplitHistoryFromLocalFolder(root);
+    expect(loaded).toHaveLength(2);
+    expect(loaded[0].originalImage).toBe(original);
+    expect(loaded[0].items.map((i) => i.image)).toEqual([piece, png("piece-b")]);
+    expect(loaded[0].clusterItems[0].image).toBe(piece);
+  });
+
+  it("拆图历史：旧格式（记录目录自带图片）仍然读得出来", async () => {
+    const root = makeDir();
+    const splitRoot = await root.getDirectoryHandle("split-history", { create: true });
+    const dir = await splitRoot.getDirectoryHandle("split-old-1", { create: true });
+    const bytes = new Uint8Array([9, 8, 7]);
+    const fh = await dir.getFileHandle("subject_001.png", { create: true });
+    const w = await fh.createWritable();
+    await w.write(bytes);
+    await w.close();
+    await appCore.writeTextFile(dir, "manifest.json", JSON.stringify({
+      version: 1, id: "old", createdAt: 1, source: { file: "" }, items: [{ index: 1, file: "subject_001.png" }],
+    }));
+
+    const [loaded] = await appCore.loadSplitHistoryFromLocalFolder(root);
+    expect(loaded.items[0].image).toBe(`data:image/png;base64,${Buffer.from(bytes).toString("base64")}`);
+  });
+
   it("normalizeImageValue 认 blob: 句柄", () => {
     expect(appCore.normalizeImageValue("blob:fake/1")).toBe("blob:fake/1");
   });

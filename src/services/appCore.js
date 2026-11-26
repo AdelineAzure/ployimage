@@ -1,5 +1,5 @@
 import JSZip from "jszip";
-import { putInputBytes, putInputImage, putInputText, readInputImage } from "./inputStore";
+import { putHashedDataUrl, putInputBytes, putInputImage, putInputText, readHashedFile, readInputImage } from "./inputStore";
 import { isObjectUrl, objectUrlForFile, sourceOfObjectUrl, toBytes, toDataUrl } from "./imageRefs";
 import {
   API_CONFIG_FILE_NAME,
@@ -4215,8 +4215,19 @@ async function writeDataUrlImageFile(dirHandle, fileNameBase, dataUrl) {
   return fileName;
 }
 
-async function readSplitHistoryImageFile(dirHandle, fileName) {
+// 拆图历史的切图按内容哈希存进 split-history/_files/，同一张切图在这个任务文件夹里
+// 只存一份（同一张源图拆多次、subject 和 cluster 完全一样的切图都会复用）。
+// manifest.json 版本 2 里的文件名就是 _files/ 下的 ref；版本 1 是记录目录里的独立文件。
+export const SPLIT_SHARED_DIR = "_files";
+const SPLIT_MANIFEST_SHARED_VERSION = 2;
+
+function makeSplitWriter(sharedDir) {
+  return async (_dirHandle, _fileNameBase, dataUrl) => putHashedDataUrl(sharedDir, dataUrl);
+}
+
+async function readSplitHistoryImageFile(dirHandle, fileName, sharedDir = null) {
   if (typeof fileName !== "string" || !fileName) return "";
+  if (sharedDir) return readHashedFile(sharedDir, fileName);
   try {
     const handle = await dirHandle.getFileHandle(fileName);
     const file = await handle.getFile();
@@ -4227,12 +4238,12 @@ async function readSplitHistoryImageFile(dirHandle, fileName) {
   }
 }
 
-async function writeSplitHistoryItemGroup(dirHandle, prefix, items = []) {
+async function writeSplitHistoryItemGroup(dirHandle, prefix, items = [], writeImage = writeDataUrlImageFile) {
   const sourceItems = Array.isArray(items) ? items : [];
   const manifestItems = [];
   for (let index = 0; index < Math.min(sourceItems.length, MAX_SPLIT_EXPORT_ITEMS); index += 1) {
     const item = sourceItems[index];
-    const file = await writeDataUrlImageFile(dirHandle, `${prefix}_${String(index + 1).padStart(3, "0")}`, item?.image || item?.edgeImage || "");
+    const file = await writeImage(dirHandle, `${prefix}_${String(index + 1).padStart(3, "0")}`, item?.image || item?.edgeImage || "");
     if (!file) continue;
     manifestItems.push({
       index: index + 1,
@@ -4251,11 +4262,11 @@ async function writeSplitHistoryItemGroup(dirHandle, prefix, items = []) {
   return manifestItems;
 }
 
-async function readSplitHistoryItemGroup(dirHandle, items = []) {
+async function readSplitHistoryItemGroup(dirHandle, items = [], sharedDir = null) {
   const output = [];
   const metaItems = Array.isArray(items) ? items : [];
   for (const item of metaItems) {
-    const image = await readSplitHistoryImageFile(dirHandle, item.file);
+    const image = await readSplitHistoryImageFile(dirHandle, item.file, sharedDir);
     if (!image) continue;
     output.push({
       ...item,
@@ -4271,22 +4282,25 @@ export async function saveSplitHistoryToLocalFolder(rootHandle, record = {}) {
   const folderName = record.folderName || `split-${stem}-${createdAt}`;
   const splitRoot = await rootHandle.getDirectoryHandle(SPLIT_HISTORY_FOLDER_NAME, { create: true });
   const splitDir = await splitRoot.getDirectoryHandle(folderName, { create: true });
-  const sourceFile = await writeDataUrlImageFile(splitDir, "original", record.originalImage || record.sourceImage || "");
-  const processFile = await writeDataUrlImageFile(splitDir, "process", record.processImage || "");
-  const clusterProcessFile = await writeDataUrlImageFile(splitDir, "cluster_process", record.clusterProcessImage || "");
-  const absorbedProcessFile = await writeDataUrlImageFile(splitDir, "absorbed_process", record.absorbedProcessImage || "");
+  // 所有图片写进共享的 _files/，按内容去重；记录目录里只放 manifest.json。
+  const sharedDir = await splitRoot.getDirectoryHandle(SPLIT_SHARED_DIR, { create: true });
+  const writeImage = makeSplitWriter(sharedDir);
+  const sourceFile = await writeImage(splitDir, "original", record.originalImage || record.sourceImage || "");
+  const processFile = await writeImage(splitDir, "process", record.processImage || "");
+  const clusterProcessFile = await writeImage(splitDir, "cluster_process", record.clusterProcessImage || "");
+  const absorbedProcessFile = await writeImage(splitDir, "absorbed_process", record.absorbedProcessImage || "");
   const sourceItems = Array.isArray(record.items) ? record.items : [];
   const sourceSplitItems = Array.isArray(record.splitItems) ? record.splitItems : sourceItems;
   const sourceClusterItems = Array.isArray(record.clusterItems) ? record.clusterItems : sourceItems;
   const sourceUpscaledItems = Array.isArray(record.upscaledItems) ? record.upscaledItems : [];
-  const manifestItems = await writeSplitHistoryItemGroup(splitDir, "subject", sourceItems);
-  const splitItems = await writeSplitHistoryItemGroup(splitDir, "split", sourceSplitItems);
-  const clusterItems = await writeSplitHistoryItemGroup(splitDir, "cluster", sourceClusterItems);
+  const manifestItems = await writeSplitHistoryItemGroup(splitDir, "subject", sourceItems, writeImage);
+  const splitItems = await writeSplitHistoryItemGroup(splitDir, "split", sourceSplitItems, writeImage);
+  const clusterItems = await writeSplitHistoryItemGroup(splitDir, "cluster", sourceClusterItems, writeImage);
   const upscaledItems = [];
   for (let index = 0; index < Math.min(sourceUpscaledItems.length, MAX_SPLIT_EXPORT_ITEMS); index += 1) {
     const item = sourceUpscaledItems[index];
-    const beforeFile = await writeDataUrlImageFile(splitDir, `upscale_before_${String(index + 1).padStart(3, "0")}`, item?.beforeImage || item?.before || "");
-    const afterFile = await writeDataUrlImageFile(splitDir, `upscale_after_${String(index + 1).padStart(3, "0")}`, item?.afterImage || item?.after || "");
+    const beforeFile = await writeImage(splitDir, `upscale_before_${String(index + 1).padStart(3, "0")}`, item?.beforeImage || item?.before || "");
+    const afterFile = await writeImage(splitDir, `upscale_after_${String(index + 1).padStart(3, "0")}`, item?.afterImage || item?.after || "");
     if (!beforeFile && !afterFile) continue;
     upscaledItems.push({
       index: index + 1,
@@ -4297,7 +4311,7 @@ export async function saveSplitHistoryToLocalFolder(rootHandle, record = {}) {
     });
   }
   const manifest = {
-    version: 1,
+    version: SPLIT_MANIFEST_SHARED_VERSION,
     id: record.id || folderName,
     createdAt,
     sourceKey: record.sourceKey || "",
@@ -4377,20 +4391,28 @@ export async function loadSplitHistoryFromLocalFolder(rootHandle) {
   } catch {
     return [];
   }
+  let sharedDir = null;
+  try {
+    sharedDir = await splitRoot.getDirectoryHandle(SPLIT_SHARED_DIR);
+  } catch {
+    // 还没有共享目录：全是旧记录。
+  }
   for await (const [entryName, entryHandle] of splitRoot.entries()) {
-    if (entryHandle.kind !== "directory") continue;
+    if (entryHandle.kind !== "directory" || entryName === SPLIT_SHARED_DIR) continue;
     try {
       const manifestHandle = await entryHandle.getFileHandle("manifest.json");
       const manifestFile = await manifestHandle.getFile();
       const meta = JSON.parse(await manifestFile.text());
-      const items = await readSplitHistoryItemGroup(entryHandle, meta.items);
-      const splitItems = await readSplitHistoryItemGroup(entryHandle, meta.splitItems || meta.items);
-      const clusterItems = await readSplitHistoryItemGroup(entryHandle, meta.clusterItems || meta.items);
+      // 版本 2：文件名是 _files/ 下的内容指纹；版本 1：记录目录里的独立文件。
+      const shared = Number(meta.version) >= SPLIT_MANIFEST_SHARED_VERSION ? sharedDir : null;
+      const items = await readSplitHistoryItemGroup(entryHandle, meta.items, shared);
+      const splitItems = await readSplitHistoryItemGroup(entryHandle, meta.splitItems || meta.items, shared);
+      const clusterItems = await readSplitHistoryItemGroup(entryHandle, meta.clusterItems || meta.items, shared);
       const upscaledItems = [];
       const metaUpscaledItems = Array.isArray(meta.upscaledItems) ? meta.upscaledItems : [];
       for (const item of metaUpscaledItems) {
-        const beforeImage = await readSplitHistoryImageFile(entryHandle, item.beforeFile);
-        const afterImage = await readSplitHistoryImageFile(entryHandle, item.afterFile);
+        const beforeImage = await readSplitHistoryImageFile(entryHandle, item.beforeFile, shared);
+        const afterImage = await readSplitHistoryImageFile(entryHandle, item.afterFile, shared);
         if (!beforeImage && !afterImage) continue;
         upscaledItems.push({
           ...item,
@@ -4398,10 +4420,10 @@ export async function loadSplitHistoryFromLocalFolder(rootHandle) {
           afterImage,
         });
       }
-      const originalImage = await readSplitHistoryImageFile(entryHandle, meta?.source?.file);
-      const processImage = await readSplitHistoryImageFile(entryHandle, meta.processFile);
-      const clusterProcessImage = await readSplitHistoryImageFile(entryHandle, meta.clusterProcessFile);
-      const absorbedProcessImage = await readSplitHistoryImageFile(entryHandle, meta.absorbedProcessFile);
+      const originalImage = await readSplitHistoryImageFile(entryHandle, meta?.source?.file, shared);
+      const processImage = await readSplitHistoryImageFile(entryHandle, meta.processFile, shared);
+      const clusterProcessImage = await readSplitHistoryImageFile(entryHandle, meta.clusterProcessFile, shared);
+      const absorbedProcessImage = await readSplitHistoryImageFile(entryHandle, meta.absorbedProcessFile, shared);
       records.push({
         id: meta.id || entryName,
         folderName: entryName,

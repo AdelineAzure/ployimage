@@ -194,6 +194,43 @@ export async function readInputImage(rootHandle, ref) {
   return task;
 }
 
+// ─── 通用：任意目录里按内容哈希存 / 读 ───
+// 拆图历史的切图共用 split-history/_files/，和 inputs/ 是同一套规则。
+// ref 就是内容指纹，所以缓存可以全局共用：同一个 ref 不管在哪个目录，内容都一样。
+
+export async function putHashedDataUrl(dirHandle, dataUrl) {
+  if (!dirHandle || typeof dataUrl !== "string" || !dataUrl) return "";
+  const parsed = dataUrlToBytes(dataUrl);
+  if (!parsed) return "";
+  const ref = `${await hashBytes(parsed.bytes)}.${parsed.ext}`;
+  if (!(await fileExists(dirHandle, ref))) {
+    await writeBinaryFile(dirHandle, ref, parsed.bytes);
+  }
+  dataUrlCache.set(ref, dataUrl);
+  return ref;
+}
+
+export async function readHashedFile(dirHandle, ref) {
+  if (!dirHandle || typeof ref !== "string" || !ref) return "";
+  if (dataUrlCache.has(ref)) return dataUrlCache.get(ref);
+  if (inflight.has(ref)) return inflight.get(ref);
+  const task = (async () => {
+    try {
+      const handle = await dirHandle.getFileHandle(ref);
+      const value = await fileToDataUrlFromFile(await handle.getFile());
+      const out = typeof value === "string" ? value : "";
+      if (out) dataUrlCache.set(ref, out);
+      return out;
+    } catch {
+      return "";
+    } finally {
+      inflight.delete(ref);
+    }
+  })();
+  inflight.set(ref, task);
+  return task;
+}
+
 // 列出 inputs/ 里现有的 ref，迁移脚本和「哪些图还在用」的清理用得上。
 export async function listInputRefs(rootHandle) {
   const dir = await getInputsDir(rootHandle, false);
