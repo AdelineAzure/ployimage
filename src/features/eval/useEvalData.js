@@ -15,6 +15,7 @@ import {
 import { loadEvalSets, loadScores, loadTagging, readSetImage, saveEvalSet, saveScores, saveTagging } from "../../services/evalStore";
 import { judgeImage, tagImage } from "../../services/evalJudge";
 import { buildTurnImageKey, ensureDirectoryPermission } from "../../services/appCore";
+import { toDataUrl } from "../../services/imageRefs";
 
 const JUDGE_CONCURRENCY = 3;
 
@@ -174,9 +175,12 @@ export function useEvalData({ rootHandle, turns, apiKeys, proxyUrl, t }) {
     if (!targets.length) return;
     const referenceImage = await readSetImage(rootHandle, set.id, evalCase.image);
     if (!referenceImage) throw new Error(t("eval.refMissing", { file: evalCase.image }));
+    // 输出图在内存里是 blob: 句柄（懒加载），发给裁判模型前取回真字节。
+    const outputImage = await toDataUrl(entry.image);
+    if (!outputImage) throw new Error(t("eval.refMissing", { file: entry.fileName || "" }));
     const res = await judgeImage(proxyUrl, {
       model: judgeModel, activeCriteria: targets, promptText: entry.promptText,
-      referenceImage, outputImage: entry.image, apiKeys, signal,
+      referenceImage, outputImage, apiKeys, signal,
     });
     const versions = set.criteriaVersions || {};
     setErrors((prev) => { const n = { ...prev }; if (res.ok) delete n[scoreKey]; else n[scoreKey] = t("eval.judgeIncomplete", { items: res.missing.join(", ") }); return n; });

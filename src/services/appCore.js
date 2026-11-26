@@ -1,4 +1,6 @@
 import JSZip from "jszip";
+import { putInputBytes, putInputImage, putInputText, readInputImage } from "./inputStore";
+import { isObjectUrl, objectUrlForFile, sourceOfObjectUrl, toBytes, toDataUrl } from "./imageRefs";
 import {
   API_CONFIG_FILE_NAME,
   API_PLATFORMS,
@@ -1307,10 +1309,20 @@ export async function postFormDataWithRetry(proxyUrl, targetPath, formData, opti
   throw lastError || new Error("Request failed");
 }
 
+// 下载文件名的扩展名按图片真实类型改写：调用方常写死 .png，
+// 但文件夹里的输出图现在多是 .webp。
+export function fixImageFileExt(filename, mime = "") {
+  const type = String(mime || "").toLowerCase();
+  const ext = type.includes("webp") ? "webp" : type.includes("jpeg") || type.includes("jpg") ? "jpg"
+    : type.includes("gif") ? "gif" : type.includes("png") ? "png" : "";
+  if (!ext || typeof filename !== "string") return filename;
+  return /\.[a-z0-9]+$/i.test(filename) ? filename.replace(/\.[a-z0-9]+$/i, `.${ext}`) : `${filename}.${ext}`;
+}
+
 export function downloadDataUrl(dataUrl, filename) {
   const a = document.createElement("a");
   a.href = dataUrl;
-  a.download = filename;
+  a.download = fixImageFileExt(filename, String(dataUrl).match(/^data:([^;,]+)/)?.[1]);
   document.body.appendChild(a);
   a.click();
   document.body.removeChild(a);
@@ -1324,7 +1336,7 @@ export async function downloadImageUrl(url, filename) {
     const blobUrl = URL.createObjectURL(blob);
     const a = document.createElement("a");
     a.href = blobUrl;
-    a.download = filename;
+    a.download = fixImageFileExt(filename, blob.type);
     document.body.appendChild(a);
     a.click();
     document.body.removeChild(a);
@@ -1346,6 +1358,8 @@ export function normalizeImageValue(value, apiBaseUrl) {
   const v = value.trim();
   if (!v) return null;
   if (v.startsWith("data:image/")) return v;
+  // blob: 是本地磁盘图的懒加载句柄（见 imageRefs.js），<img src> 能直接用。
+  if (v.startsWith("blob:")) return v;
   if (/^https?:\/\//i.test(v)) return v;
   // 裸 base64 要在「以 / 开头 = 相对路径」之前判断：JPEG 的 base64 恒以 "/9j/" 开头，
   // 原来会被当成路径拼到 API 域名后面，变成一个打不开的 URL，图片被存成 .txt。
@@ -3648,6 +3662,12 @@ export async function resolveSplitSourceDataUrl(rawImage, options = {}) {
   const proxyUrl = options.proxyUrl || runtimeConfig.proxyUrl || "";
   let normalized = normalizeImageValue(rawImage, apiBaseUrl);
   if (!normalized) return null;
+  // 拆图整条链路（量像素、存 split-history、导出）都要真字节，
+  // blob: 句柄在这里一次性取回成 data URL。
+  if (isObjectUrl(normalized)) {
+    const local = await toDataUrl(normalized);
+    return local ? normalizeImageValue(local, apiBaseUrl) : null;
+  }
   if (/^https?:\/\//i.test(normalized)) {
     const proxied = await proxyFetchImageAsDataUrl(proxyUrl, normalized);
     normalized = normalizeImageValue(proxied, apiBaseUrl) || normalized;
@@ -4063,51 +4083,39 @@ export async function writeBinaryFile(dirHandle, fileName, content) {
   await writable.close();
 }
 
+// 把一张输入图存进 inputs/（按内容去重），返回它的 ref 文件名。
+// data URL 直接存；远端 URL 先下载，下载不回来就把 URL 本身当文本存，
+// 这样链路和以前一致，只是落点从 turn 目录换成了共享的 inputs/。
+async function storeTurnInput(rootHandle, image) {
+  if (typeof image !== "string" || !image) return null;
+  const direct = await putInputImage(rootHandle, image);
+  if (direct) return direct;
+  if (/^https?:\/\//i.test(image)) {
+    try {
+      const remote = await fetchImageBytes(image);
+      const ref = await putInputBytes(rootHandle, remote.bytes, remote.ext);
+      if (ref) return ref;
+    } catch {
+      // 取不回来就退回存 URL 文本。
+    }
+    return putInputText(rootHandle, image);
+  }
+  return null;
+}
+
 export async function saveTurnToLocalFolder(rootHandle, turn) {
   const dirName = getTurnDirName(turn);
   const turnDir = await rootHandle.getDirectoryHandle(dirName, { create: true });
   const promptVariants = getTurnPromptVariants(turn);
-  let referenceImageFile = null;
-  if (typeof turn.referenceImage === "string" && turn.referenceImage) {
-    const fromData = dataUrlToBytes(turn.referenceImage);
-    if (fromData) {
-      referenceImageFile = `reference_image.${fromData.ext}`;
-      await writeBinaryFile(turnDir, referenceImageFile, fromData.bytes);
-    } else if (/^https?:\/\//i.test(turn.referenceImage)) {
-      try {
-        const remote = await fetchImageBytes(turn.referenceImage);
-        referenceImageFile = `reference_image.${remote.ext}`;
-        await writeBinaryFile(turnDir, referenceImageFile, remote.bytes);
-      } catch {
-        referenceImageFile = "reference_image.txt";
-        await writeTextFile(turnDir, referenceImageFile, turn.referenceImage);
-      }
-    }
-  }
-  const styleReferenceImageFiles = [];
+  // 输入图（参考图 / 风格参考图）不再每个 turn 存一份，改为按内容哈希存到
+  // inputs/ 下，prompt.json 里只记引用。同一张图发一百次也只有一份文件。
+  // 旧的 reference_image.* 仍然能读，见 loadTurnsFromLocalFolder。
+  const referenceImageRef = await storeTurnInput(rootHandle, turn.referenceImage);
+  const styleReferenceImageRefs = [];
   const styleReferenceImages = Array.isArray(turn.styleReferenceImages) ? turn.styleReferenceImages : [];
   for (let index = 0; index < Math.min(styleReferenceImages.length, MAX_STYLE_REFERENCE_IMAGES); index += 1) {
-    const image = styleReferenceImages[index];
-    if (typeof image !== "string" || !image) continue;
-    const fromData = dataUrlToBytes(image);
-    if (fromData) {
-      const fileName = `style_reference_${index + 1}.${fromData.ext}`;
-      await writeBinaryFile(turnDir, fileName, fromData.bytes);
-      styleReferenceImageFiles.push(fileName);
-      continue;
-    }
-    if (/^https?:\/\//i.test(image)) {
-      try {
-        const remote = await fetchImageBytes(image);
-        const fileName = `style_reference_${index + 1}.${remote.ext}`;
-        await writeBinaryFile(turnDir, fileName, remote.bytes);
-        styleReferenceImageFiles.push(fileName);
-      } catch {
-        const fileName = `style_reference_${index + 1}.txt`;
-        await writeTextFile(turnDir, fileName, image);
-        styleReferenceImageFiles.push(fileName);
-      }
-    }
+    const ref = await storeTurnInput(rootHandle, styleReferenceImages[index]);
+    if (ref) styleReferenceImageRefs.push(ref);
   }
   const manifest = {
     id: turn.id,
@@ -4121,8 +4129,9 @@ export async function saveTurnToLocalFolder(rootHandle, turn) {
     apiBaseUrl: resolveApiBaseUrl(turn.apiBaseUrl),
     apiKeys: normalizeApiKeys(turn.apiKeys),
     aspectRatio: normalizeAspectRatio(turn.aspectRatio ?? turn.geminiAspectRatio),
-    referenceImageFile,
-    styleReferenceImageFiles,
+    // 输入图只记 inputs/ 下的引用，不在 turn 目录里复制。
+    referenceImageRef,
+    styleReferenceImageRefs,
     selectedModelIds: turn.selectedModelIds || [],
     modelCounts: turn.modelCounts || {},
     status: turn.status || "done",
@@ -4144,6 +4153,25 @@ export async function saveTurnToLocalFolder(rootHandle, turn) {
           const fileName = `${base}.${fromData.ext}`;
           await writeBinaryFile(turnDir, fileName, fromData.bytes);
           files.push(fileName);
+          continue;
+        }
+        // 已经在盘上的图（从文件夹加载后又重存，比如重试过的 turn）。
+        if (isObjectUrl(img)) {
+          const source = sourceOfObjectUrl(img);
+          const sameExt = source ? source.fileName.slice(source.fileName.lastIndexOf(".") + 1) : "";
+          const sameName = source ? `${base}.${sameExt}` : "";
+          // 就是这个文件本身：不能重写。重写会让浏览器判定 File 已改动，
+          // 这条 blob: URL 随之失效，界面上的图就挂了。内容没变，直接记文件名。
+          if (source && source.dirName === dirName && source.fileName === sameName) {
+            files.push(sameName);
+            continue;
+          }
+          const local = await toBytes(img);
+          if (local) {
+            const fileName = `${base}.${local.ext}`;
+            await writeBinaryFile(turnDir, fileName, local.bytes);
+            files.push(fileName);
+          }
           continue;
         }
         if (typeof img === "string" && /^https?:\/\//i.test(img)) {
@@ -4848,6 +4876,11 @@ export async function loadTurnsFromLocalFolder(rootHandle) {
         : [normalizePromptVariant({ key: "single", label: "PROMPT", prompt: meta.prompt || "" }, 0)];
       const promptLookup = new Map(promptVariants.map((variant) => [variant.key, variant]));
       let referenceImage = meta.referenceImage || null;
+      // 新格式：inputs/<hash>.jpg，按 ref 读并在内存里共用同一个字符串。
+      if (!referenceImage && typeof meta.referenceImageRef === "string" && meta.referenceImageRef) {
+        referenceImage = (await readInputImage(rootHandle, meta.referenceImageRef)) || null;
+      }
+      // 旧格式：turn 目录里自带一份 reference_image.*，迁移前的文件夹还是这样。
       if (!referenceImage && typeof meta.referenceImageFile === "string" && meta.referenceImageFile) {
         try {
           const rf = await entryHandle.getFileHandle(meta.referenceImageFile);
@@ -4861,7 +4894,13 @@ export async function loadTurnsFromLocalFolder(rootHandle) {
         } catch {}
       }
       const styleReferenceImages = [];
-      if (Array.isArray(meta.styleReferenceImageFiles)) {
+      if (Array.isArray(meta.styleReferenceImageRefs)) {
+        for (const ref of meta.styleReferenceImageRefs.slice(0, MAX_STYLE_REFERENCE_IMAGES)) {
+          if (typeof ref !== "string" || !ref) continue;
+          const value = await readInputImage(rootHandle, ref);
+          if (value) styleReferenceImages.push(value);
+        }
+      } else if (Array.isArray(meta.styleReferenceImageFiles)) {
         for (const fileName of meta.styleReferenceImageFiles.slice(0, MAX_STYLE_REFERENCE_IMAGES)) {
           if (typeof fileName !== "string" || !fileName) continue;
           try {
@@ -4896,8 +4935,9 @@ export async function loadTurnsFromLocalFolder(rootHandle) {
             if (/\.txt$/i.test(fileName)) {
               images.push((await f.text()).trim());
             } else {
-              const dataUrl = await fileToDataUrlFromFile(f);
-              if (typeof dataUrl === "string") images.push(dataUrl);
+              // 输出图不读内容，只发一条 blob: URL：浏览器等 <img> 真要画了
+              // 才去磁盘取字节。以前这里是 base64，几百个 turn 能吃掉上 GB。
+              images.push(objectUrlForFile(entryName, fileName, f));
             }
           } catch {}
         }
@@ -5306,6 +5346,14 @@ export async function downloadAllAsZip(turns) {
         const fromDataUrl = dataUrlToBytes(img);
         if (fromDataUrl) {
           folder.file(`${resultBase}_${index}.${fromDataUrl.ext}`, fromDataUrl.bytes);
+          continue;
+        }
+        // 从文件夹加载的图是 blob: 句柄，这里才去磁盘取真字节。
+        if (isObjectUrl(img)) {
+          const local = await toBytes(img);
+          if (local) {
+            folder.file(`${resultBase}_${index}.${local.ext}`, local.bytes);
+          }
           continue;
         }
         if (/^https?:\/\//i.test(img)) {
@@ -5771,6 +5819,7 @@ export async function resolveEditImageDataUrls(proxyUrl, imageInputs, apiBaseUrl
       const normalized = normalizeImageValue(image, apiBaseUrl);
       if (!normalized) return null;
       if (normalized.startsWith("data:image/")) return normalized;
+      if (isObjectUrl(normalized)) return (await toDataUrl(normalized)) || null;
       if (!/^https?:\/\//i.test(normalized)) return null;
       const proxied = await proxyFetchImageAsDataUrl(proxyUrl, normalized);
       const dataUrl = normalizeImageValue(proxied, apiBaseUrl);
@@ -6130,6 +6179,7 @@ export async function callGeminiAPI(proxyUrl, model, prompt, imageBase64, option
       const normalized = normalizeImageValue(image, apiBaseUrl);
       if (!normalized) return null;
       if (normalized.startsWith("data:image/")) return normalized;
+      if (isObjectUrl(normalized)) return (await toDataUrl(normalized)) || null;
       if (!/^https?:\/\//i.test(normalized)) return null;
       const proxied = await proxyFetchImageAsDataUrl(proxyUrl, normalized);
       const resolved = normalizeImageValue(proxied, apiBaseUrl);

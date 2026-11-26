@@ -5,6 +5,8 @@ import * as AppI18n from "./i18n";
 import { useUndoRedoText } from "./hooks/useUndoRedoText";
 import { getRuntimeConfig, setRuntimeConfig } from "./services/runtimeConfig";
 import * as AppCore from "./services/appCore";
+import { isObjectUrl, releaseObjectUrls, toBytes, toDataUrl } from "./services/imageRefs";
+import { clearInputCache } from "./services/inputStore";
 import { mono, S } from "./styles/appStyles";
 import { AtlasThumbnailModal } from "./features/atlas/AtlasThumbnailModal";
 import { CanvasPage } from "./features/canvas/CanvasPage";
@@ -2627,6 +2629,12 @@ export default function App() {
           if (!data) continue;
           fileName = `${stem}.${data.ext}`;
           await writeBinaryFile(atlasDir, fileName, data.bytes);
+        } else if (isObjectUrl(normalized)) {
+          // 从文件夹加载的图是 blob: 句柄，这里取回真字节再写盘。
+          const local = await toBytes(normalized);
+          if (!local) continue;
+          fileName = `${stem}.${local.ext}`;
+          await writeBinaryFile(atlasDir, fileName, local.bytes);
         } else if (/^https?:\/\//i.test(normalized)) {
           const remote = await fetchImageBytes(normalized);
           fileName = `${stem}.${remote.ext}`;
@@ -2683,6 +2691,10 @@ export default function App() {
       setHistoryFolderMsg(t("history.folderReadDenied"));
       return false;
     }
+    // 换文件夹 / 重新加载：上一批输出图的 blob: 句柄和输入图缓存都作废，
+    // 不回收的话映射表会一直攒着（旧 turn 已经从 state 里扔了，URL 还在）。
+    releaseObjectUrls();
+    clearInputCache();
     const apiConfig = await loadApiConfigFromLocalFolder(dirHandle);
     const loadedApiKeys = normalizeApiKeys(apiConfig);
     setApiKeys(loadedApiKeys);
@@ -3685,8 +3697,11 @@ export default function App() {
     setPreviewImage(normalized);
   }, [previewGalleryItems]);
 
-  const addImageToCanvas = useCallback((payload) => {
-    const image = typeof payload?.image === "string" ? payload.image.trim() : "";
+  const addImageToCanvas = useCallback(async (payload) => {
+    const raw = typeof payload?.image === "string" ? payload.image.trim() : "";
+    // 从文件夹加载的输出图是 blob: 句柄，加进输入区前取回真字节，
+    // 这样之后发给模型、再落盘去重都按 data URL 走。
+    const image = isObjectUrl(raw) ? await toDataUrl(raw) : raw;
     if (!image || !image.startsWith("data:image/")) return;
     setUploadedInputImages((prev) => {
       const base = (Array.isArray(prev) ? prev : []).filter((item) => typeof item === "string" && item);
