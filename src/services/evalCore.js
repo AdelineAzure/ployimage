@@ -1,3 +1,4 @@
+import { MAX_DETECT_IMAGES_PER_BATCH } from "../config/appConfig";
 // ─── 评测打分（Eval）纯逻辑 ───
 // 方案见 docs/eval-plan.html。这里只放不依赖 React / DOM 的计算，方便单测：
 // 标准归一化、哪些条目对一张图生效、加权总分、关键项、裁判提示词与解析。
@@ -92,7 +93,8 @@ export function normalizeEvalSet(raw, fallbackId = "set-01") {
     criteria: (Array.isArray(src.criteria) ? src.criteria : []).map((c, i) => normalizeCriterion(c, i)),
     // 每条标准各自的版本号：描述改写或新增时 +1，GPT 分数按旧版本判的就算过期。
     criteriaVersions: src.criteriaVersions && typeof src.criteriaVersions === "object" ? { ...src.criteriaVersions } : {},
-    cases: (Array.isArray(src.cases) ? src.cases : []).slice(0, MAX_CASES_PER_SET).map((c, i) => normalizeCase(c, i)),
+    ...(src.kind==="multi"?{kind:"multi",groups:Array.isArray(src.groups)?src.groups.filter(g=>Array.isArray(g?.images)&&g.images.length>=1&&g.images.length<=MAX_DETECT_IMAGES_PER_BATCH&&g.images.every(x=>typeof x==="string"&&/^[^/]+[.]jpe?g$/i.test(x))):[]}:{}),
+    cases: src.kind==="multi"?[]:(Array.isArray(src.cases) ? src.cases : []).slice(0, MAX_CASES_PER_SET).map((c, i) => normalizeCase(c, i)),
   };
 }
 

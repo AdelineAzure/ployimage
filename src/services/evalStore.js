@@ -59,7 +59,7 @@ export async function loadEvalSets(rootHandle) {
     const set = normalizeEvalSet({ ...base, id: name }, name);
     // set.json 里漏写的图片补成用例，方便直接往文件夹里丢图。
     const known = new Set(set.cases.map((c) => c.image));
-    const extra = images.filter((fn) => !known.has(fn)).map((fn) => ({ id: fn.replace(/\.[^.]+$/, ""), image: fn, tags: [], extra: [], skip: [], note: "" }));
+    const extra = set.kind==="multi"?[]:images.filter((fn) => !known.has(fn)).map((fn) => ({ id: fn.replace(/\.[^.]+$/, ""), image: fn, tags: [], extra: [], skip: [], note: "" }));
     set.cases = [...set.cases, ...extra].slice(0, 10);
     set.hasFile = !!raw;
     sets.push(set);

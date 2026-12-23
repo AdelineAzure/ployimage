@@ -43,7 +43,7 @@ const AMBER = "#f59e0b";
 const AMBER_BORDER = "rgba(245,158,11,0.55)";
 
 // 单个「图片+输出」小组：图上标红/绿角标，下面是输出文字，边框随评级变色。
-function ChatItemGroup({ recordId, item, resultField, onRateItem, onRerunItem, onOpenViewer }) {
+export function ChatItemGroup({ recordId, item, resultField, onRateItem, onRerunItem, onOpenViewer, compact = false }) {
   const { t } = useI18n();
   const rating = item?.rating === "red" || item?.rating === "green" || item?.rating === "yellow" ? item.rating : null;
   const status = item?.status || "done";
@@ -81,7 +81,7 @@ function ChatItemGroup({ recordId, item, resultField, onRateItem, onRerunItem, o
       ? item?.error || t("chat.error")
       : item?.outputText || "";
   // 只对已完成的输出解析；加载中/报错时显示的是状态文字，不是模型输出。
-  const outputJson = status === "done" ? parseOutputJson(outputText) : null;
+  const outputJson = status === "done" && !parseFailed ? ((item?.multi && item?.structured) || parseOutputJson(outputText)) : null;
   // 展开层里可以切回原文：JSON 渲染会隐藏围栏外的说明文字，排查时要能看到模型原话。
   const [showRaw, setShowRaw] = useState(false);
 
@@ -108,15 +108,19 @@ function ChatItemGroup({ recordId, item, resultField, onRateItem, onRerunItem, o
         ...groupBorder,
       }}
     >
-      {image ? (
+      {compact ? <button type="button" className="mc-output" title={item.explanation} onClick={()=>setExpanded(true)}>
+        <b>{item.verdict}</b><span>{item.ms!=null ? Math.round(item.ms)+' ms · ' : ''}{item.review?'建议复核 · ':''}查看原文 ↗</span>
+      </button> : <>
+      {image || item.multi ? (
         <div style={{ position: "relative" }}>
+          {item.multi ? <div onClick={()=>setExpanded(true)} title={item.id+' · '+item.expected+' · '+item.ms+' ms · '+item.outputLabel+' · '+item.explanation} style={{display:'grid',gridTemplateColumns:'repeat('+Math.ceil(Math.sqrt(item.images.length))+',1fr)',aspectRatio:'1',borderRadius:8,overflow:'hidden',cursor:'zoom-in'}}>{item.images.map((src,i)=><img loading="lazy" key={i} alt={item.id+'-'+(i+1)} src={src} style={{width:'100%',aspectRatio:'1',objectFit:'contain'}}/>)}</div> :
           <img
             onClick={() => onOpenViewer?.(item.id)}
             title={t("chat.viewerOpen")}
             src={image}
             alt="input"
             style={{ width: "100%", borderRadius: 8, display: "block", background: "#0b0b0d", objectFit: "cover", aspectRatio: "1 / 1", cursor: "zoom-in" }}
-          />
+          />}
           {rating ? (
             <span
               style={{
@@ -239,14 +243,15 @@ function ChatItemGroup({ recordId, item, resultField, onRateItem, onRerunItem, o
         </div>
       ) : null}
 
+      {item.viewHint&&<div style={{fontSize:11,color:"#d4d4d8",minHeight:item.paired?53:32}}>{item.id} · 标注 {item.viewHint}</div>}
       <div
         ref={outputRef}
         onClick={() => outputText && setExpanded(true)}
         title={outputText ? t("chat.expandOutput") : ""}
         style={{
           ...S.viewerInfoPromptText,
-          minHeight: 48,
-          maxHeight: 160,
+          minHeight: recordId && item.paired ? 104 : 48,
+          maxHeight: item.paired ? 104 : 160,
           fontSize: 11,
           opacity: status === "error" ? 0.9 : 1,
           color: status === "error" ? "#fca5a5" : "#e2e8f0",
@@ -260,6 +265,7 @@ function ChatItemGroup({ recordId, item, resultField, onRateItem, onRerunItem, o
         )}
       </div>
 
+      </>}
       {expanded ? (
         <div
           onClick={() => setExpanded(false)}
@@ -289,7 +295,7 @@ function ChatItemGroup({ recordId, item, resultField, onRateItem, onRerunItem, o
               padding: 16,
             }}
           >
-            {image ? (
+            {item.multi ? <div>{item.id} · {item.expected} · {item.ms} ms<div style={{display:'flex',flexWrap:'wrap',maxHeight:'44vh',overflowY:'auto'}}>{item.images.map((src,i)=><img key={i} src={src} style={{width:'25%',maxHeight:'26vh',objectFit:'contain'}}/>)}</div>{item.outputLabel}<div>{item.explanation}</div></div> : image ? (
               <img
                 src={image}
                 alt="input"
@@ -344,7 +350,7 @@ function ChatItemGroup({ recordId, item, resultField, onRateItem, onRerunItem, o
         </div>
       ) : null}
 
-      <div style={{ display: "flex", alignItems: "center", gap: 4 }}>
+      {onRateItem && <div style={{ display: "flex", alignItems: "center", gap: 4 }}>
         <button
           type="button"
           title={t("chat.rateGood")}
@@ -393,7 +399,7 @@ function ChatItemGroup({ recordId, item, resultField, onRateItem, onRerunItem, o
         >
           <span style={{ color: RATING_RED }}>●</span>
         </button>
-        <button
+        {onRerunItem && <button
           type="button"
           title={t("chat.rerun")}
           onClick={() => onRerunItem?.(recordId, item.id)}
@@ -401,8 +407,8 @@ function ChatItemGroup({ recordId, item, resultField, onRateItem, onRerunItem, o
           style={{ ...S.turnActionBtn, flex: 1, padding: "2px 4px", fontSize: 12, opacity: status === "loading" ? 0.5 : 1 }}
         >
           ↻
-        </button>
-      </div>
+        </button>}
+      </div>}
     </div>
   );
 }
@@ -435,7 +441,7 @@ export function ChatMessageCard({ record, onRateItem, onRerunItem, onReuse, onDe
   // 文本记录排 6 列，图片记录保持缩略图能看清的宽度。
   const hasTextItems = items.some((it) => typeof it?.text === "string" && it.text);
 
-  const total = items.length;
+  const total = record.multi ? items.filter(it=>it.rating==='green'||it.rating==='red').length : items.length;
   const redCount = items.filter((it) => it?.rating === "red").length;
   const errorRate = total > 0 ? Math.round((redCount / total) * 100) : 0;
 
@@ -449,17 +455,18 @@ export function ChatMessageCard({ record, onRateItem, onRerunItem, onReuse, onDe
             color: "#a1a1aa",
             flex: 1,
             minWidth: 0,
-            whiteSpace: "nowrap",
+            whiteSpace: record.paired ? "normal" : "nowrap",
+            minHeight: record.paired ? 48 : undefined,
             overflow: "hidden",
             textOverflow: "ellipsis",
           }}
           title={`#${record?.seq || 0} · ${formatUiDateTime(record?.createdAt, uiLanguage)} · ${record?.model || ""}${record?.templateTitle ? ` · ${record.templateTitle}` : ""}`}
         >
-          #{record?.seq || 0} · {formatUiDateTime(record?.createdAt, uiLanguage)} · {record?.model || ""}
+          {"#"+record.seq+" · "+formatUiDateTime(record.createdAt, uiLanguage)+" · "+record.model}
           {record?.templateTitle ? ` · ${record.templateTitle}` : ""}
         </span>
         <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
-          <span
+          {<span
             title={`${t("chat.errorRate")}: ${redCount}/${total}`}
             style={{
               fontFamily: mono,
@@ -472,8 +479,8 @@ export function ChatMessageCard({ record, onRateItem, onRerunItem, onReuse, onDe
               whiteSpace: "nowrap",
             }}
           >
-            {t("chat.errorRate")} {errorRate}% ({redCount}/{total})
-          </span>
+            {t("chat.errorRate")} {total ? errorRate+'%' : '—'} ({redCount}/{total})
+          </span>}
           {/* 导出仅在有文本用例时出现：图片小组的输入是 base64，导出无意义。 */}
           {textItemCount > 0 ? (
             <>
@@ -500,17 +507,17 @@ export function ChatMessageCard({ record, onRateItem, onRerunItem, onReuse, onDe
           {copiedKind === "failed" ? (
             <span style={{ fontSize: 11, color: "#fca5a5" }}>{t("detect.copyFailed")}</span>
           ) : null}
-          <button type="button" title={t("chat.reuse")} onClick={() => onReuse?.(record.id)} style={S.turnActionBtn}>
+          {onReuse && <button type="button" title={t("chat.reuse")} onClick={() => onReuse?.(record.id)} style={S.turnActionBtn}>
             {t("chat.reuse")}
-          </button>
-          <button
+          </button>}
+          {onDelete && <button
             type="button"
             title={t("chat.delete")}
             onClick={() => onDelete?.(record.id)}
             style={{ ...S.turnActionBtn, borderColor: RATING_RED_BORDER, color: "#fca5a5" }}
           >
             {t("chat.delete")}
-          </button>
+          </button>}
         </div>
       </div>
 
@@ -527,7 +534,7 @@ export function ChatMessageCard({ record, onRateItem, onRerunItem, onReuse, onDe
           onClick={() => setPromptExpanded((v) => !v)}
           title={promptExpanded ? t("chat.collapse") : t("chat.expand")}
         >
-          <div style={{ ...S.turnPromptText, ...(promptExpanded ? null : S.turnPromptTextCompact) }}>
+          <div style={{ ...S.turnPromptText, ...(promptExpanded ? null : S.turnPromptTextCompact), ...(record.paired ? {minHeight:72} : {}) }}>
             <PromptTextWithChips text={record.prompt} />
           </div>
         </div>
@@ -540,7 +547,7 @@ export function ChatMessageCard({ record, onRateItem, onRerunItem, onReuse, onDe
       <div
         style={{
           display: "grid",
-          gridTemplateColumns: hasTextItems
+          gridTemplateColumns: record.multi ? "repeat(auto-fill, minmax(min(100%, 116px), 1fr))" : hasTextItems
             ? "repeat(6, minmax(0, 1fr))"
             : "repeat(auto-fill, minmax(130px, 1fr))",
           gap: 12,
@@ -551,7 +558,7 @@ export function ChatMessageCard({ record, onRateItem, onRerunItem, onReuse, onDe
           <ChatItemGroup
             key={item.id}
             recordId={record.id}
-            item={item}
+            item={record.paired ? {...item,paired:true} : item}
             resultField={record?.resultField || "result"}
             onRateItem={onRateItem}
             onRerunItem={onRerunItem}

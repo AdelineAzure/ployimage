@@ -1,3 +1,6 @@
+import { viewRequest } from "./views.mjs";
+import { DetectionControls } from "./features/chat/DetectionControls";
+import { FourDetect } from "./features/chat/FourDetect";
 import { useState, useRef, useCallback, useEffect, useMemo } from "react";
 import * as AppConfig from "./config/appConfig";
 import { CF_WORKER_CODE } from "./config/cloudflareWorkerCode";
@@ -423,7 +426,8 @@ export default function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [compareAEditor.value, compareBEditor.value, compareCEditor.value, compareDEditor.value, compareEEditor.value, compareFEditor.value, compareGEditor.value, compareHEditor.value]
   );
-  const [activePage, setActivePage] = useState("workspace");
+  const [activePage, setActivePage] = useState(location.port==="5198" || location.hash==="#detect-views" ? "chat" : "workspace");
+  const [fourDetect,setFourDetect] = useState(location.port==="5198" || location.hash === "#detect-views");
   // ─── 批量检测 Tab 状态 ───
   const chatEditor = useUndoRedoText("");
   const chatInputRef = useRef(null);
@@ -3581,6 +3585,16 @@ export default function App() {
   const imagesEntryDisabled = chatTextCases.length > 0;
   const textsEntryDisabled = chatImages.length > 0;
   // 没指令时 handleChatSend 会静默 return；多一种输入模式后这个死点击更难解释，所以真正 disable。
+  const runFourGemma = (instruction, images, numbered=false) => {
+            const m = getDetectModel("gemma4-26b-a4b");
+            const apiKey = getApiKeyForPlatform(apiKeys, m.platform);
+            if (!apiKey || !proxyUrl.trim()) throw Error("请先加载含 Lumina 配置的历史文件夹并检查代理设置");
+            return callChatCompletion(proxyUrl.trim(), {
+              model: m.id, ...viewRequest(images, instruction, numbered),
+              apiKey, apiPlatform: m.platform, apiBaseUrl: getDefaultApiBaseUrl(m.platform),
+              targetPath: m.targetPath, signal: AbortSignal.timeout(45000),
+            });
+          };
   const canDetect = !chatSending && !!(chatEditor.value || "").trim();
   const queueCount = visibleTurns.filter((t) => t.status === "queued").length;
   const runningCount = visibleTurns.filter((t) => t.status === "running").length;
@@ -3716,7 +3730,7 @@ export default function App() {
   }, [t]);
 
   useEffect(() => {
-    if (!folderSupported || historyDirHandle || typeof window === "undefined") return;
+    if (!folderSupported || historyDirHandle || typeof window === "undefined" || location.port==="5198" || ["#orient","#detect-views"].includes(location.hash)) return;
     if (hasAutoPromptedHistoryFolderRef.current) return;
     hasAutoPromptedHistoryFolderRef.current = true;
     let cancelled = false;
@@ -3932,6 +3946,8 @@ export default function App() {
         </div>
         {activePage === "eval" && (
           <EvalPage
+            onResults={()=>{setFourDetect(true);setActivePage("chat")}}
+            runGemma={runFourGemma}
             ev={evalData}
             folderName={historyDirName}
             onPickFolder={() => handlePickHistoryFolder({ source: "manual" })}
@@ -3954,6 +3970,12 @@ export default function App() {
           />
         )}
         <div style={activePage === "chat" ? undefined : { display: "none" }}>
+          <div style={{display:"flex",gap:8,marginBottom:16}}>
+            <button type="button" style={{...S.modeTab,...(!fourDetect?S.modeTabActive:{})}} onClick={()=>setFourDetect(false)}>单图 / 文本</button>
+            <button type="button" style={{...S.modeTab,...(fourDetect?S.modeTabActive:{})}} onClick={()=>setFourDetect(true)}>多视图检测</button>
+          </div>
+          {activePage==="chat" && fourDetect && <FourDetect runGemma={runFourGemma} root={historyDirHandle} />}
+          <div hidden={fourDetect}>
           {/* 输入区：左侧检测指令输入框（复用 workspace 输入框样式），右侧检测模版面板 */}
           <section style={{ marginBottom: 24 }}>
             <div style={S.inputGrid}>
@@ -4139,162 +4161,7 @@ export default function App() {
           </section>
 
           {/* 模型行 + 统计看板（左） 与 模版面板（右） */}
-          <section style={{ marginBottom: 24 }}>
-            <div style={S.modelTemplateGrid}>
-              <div style={S.modelsPanel}>
-                <div style={S.modelsHeadRow}>
-                  <label style={{ ...S.label, marginBottom: 0 }}>
-                    {t("workspace.models")}{" "}
-                    <span style={{ color: "#888", fontWeight: 400 }}>
-                      ({selectedDetectModels.length}/{DETECT_MODELS.length})
-                    </span>
-                  </label>
-                  <span style={{ fontFamily: mono, fontSize: 11, color: "#71717a" }}>
-                    {t("detect.modelsHint")}
-                  </span>
-                </div>
-                {/* 检测模型多选：勾两个就把同一批用例各跑一遍，结果并排成两张卡做对比。
-                    没配 Key 的模型照常可勾（点了会在小组上报缺 Key），但 chip 上灰一点做提示。 */}
-                <div style={{ display: "grid", gridTemplateColumns: `repeat(${DETECT_MODELS.length}, minmax(0, 1fr))`, gap: 8, marginTop: 4 }}>
-                  {DETECT_MODELS.map((model) => {
-                    const selected = selectedDetectModels.includes(model.id);
-                    const hasKey = !!getApiKeyForPlatform(apiKeys, model.platform);
-                    // 最后一个不让取消：一个都不勾的话点检测什么也不会发生。
-                    const isLastSelected = selected && selectedDetectModels.length === 1;
-                    return (
-                      <button
-                        key={model.id}
-                        type="button"
-                        onClick={() =>
-                          setSelectedDetectModels((prev) => {
-                            const base = normalizeSelectedDetectModels(prev);
-                            if (!base.includes(model.id)) return [...base, model.id];
-                            if (base.length === 1) return base;
-                            return base.filter((id) => id !== model.id);
-                          })
-                        }
-                        disabled={isLastSelected}
-                        title={
-                          hasKey
-                            ? `${model.name} · ${model.platform}${model.vision ? "" : ` · ${t("detect.modelTextOnly")}`}`
-                            : t("detect.missingPlatformKey", { platform: model.platform })
-                        }
-                        style={{
-                          ...S.modelChip,
-                          background: selected ? "rgba(255,255,255,0.12)" : "rgba(255,255,255,0.03)",
-                          borderColor: selected ? "#facc15" : "rgba(255,255,255,0.08)",
-                          cursor: isLastSelected ? "default" : "pointer",
-                          opacity: hasKey ? 1 : 0.55,
-                        }}
-                      >
-                        <span style={{ ...S.chipName, maxWidth: "none" }} title={model.name}>
-                          {model.shortName || model.name}
-                        </span>
-                        {!model.vision && (
-                          <span style={{ fontFamily: mono, fontSize: 9, color: "#a1a1aa", marginLeft: 4 }}>
-                            T
-                          </span>
-                        )}
-                        {selected && <span style={S.check}>✓</span>}
-                      </button>
-                    );
-                  })}
-                </div>
-                {/* 勾了无视觉通道的模型又传了图：请求会被跳过，提前讲清楚。 */}
-                {chatImages.length > 0 &&
-                selectedDetectModels.some((id) => getDetectModel(id)?.vision === false) ? (
-                  <p style={{ fontFamily: mono, fontSize: 11, color: "#fbbf24", marginTop: 6, lineHeight: 1.5 }}>
-                    {t("detect.visionWarning", {
-                      models: selectedDetectModels
-                        .map((id) => getDetectModel(id))
-                        .filter((m) => m && !m.vision)
-                        .map((m) => m.shortName || m.name)
-                        .join(", "),
-                    })}
-                  </p>
-                ) : null}
-                {/* 统计看板：填满模型行下方的空白 */}
-                <div style={{ display: "grid", gridTemplateColumns: "repeat(5, minmax(0, 1fr))", gap: 8, marginTop: 4 }}>
-                  {[
-                    { label: t("detect.statTotal"), value: detectOverview.all.total, color: "#e4e4e7" },
-                    { label: t("detect.statGreen"), value: detectOverview.all.green, color: "#86efac" },
-                    { label: t("detect.statRed"), value: detectOverview.all.red, color: "#fca5a5" },
-                    { label: t("detect.statYellow"), value: detectOverview.all.yellow, color: "#fde047" },
-                    { label: t("detect.statPending"), value: detectOverview.all.pending, color: "#a1a1aa" },
-                  ].map((cell) => (
-                    <div key={cell.label} style={{ border: "1px solid rgba(255,255,255,0.07)", borderRadius: 8, padding: "10px 12px", background: "rgba(255,255,255,0.02)" }}>
-                      <div style={{ fontFamily: mono, fontSize: 22, fontWeight: 700, color: cell.color, lineHeight: 1.1 }}>{cell.value}</div>
-                      <div style={{ fontFamily: mono, fontSize: 10, letterSpacing: 1, textTransform: "uppercase", color: "#71717a", marginTop: 4 }}>{cell.label}</div>
-                    </div>
-                  ))}
-                </div>
-                <div style={{ ...S.imageSizePanel, marginTop: "auto" }}>
-                  {(() => {
-                    const rated = detectOverview.all.red + detectOverview.all.green;
-                    const overallRate = rated ? Math.round((detectOverview.all.red / rated) * 100) : null;
-                    return (
-                      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12, flexWrap: "wrap" }}>
-                        <span style={{ fontFamily: mono, fontSize: 12, color: "#a1a1aa" }}>
-                          {t("detect.overallRate")}: {overallRate === null ? "—" : `${overallRate}% (${detectOverview.all.red}/${rated})`}
-                        </span>
-                        {detectOverview.activeStat && (
-                          <span style={{ fontFamily: mono, fontSize: 12, color: "#a1a1aa" }}>
-                            {t("detect.activeTemplate")}: {(() => {
-                              const s = detectOverview.activeStat;
-                              const r = s.total ? Math.round((s.red / s.total) * 100) : null;
-                              return r === null ? "—" : `${r}% (${s.red}/${s.total})`;
-                            })()}
-                          </span>
-                        )}
-                      </div>
-                    );
-                  })()}
-                </div>
-              </div>
-              <aside style={S.templatePanel}>
-                <div style={S.templatePanelHead}>
-                  <label style={{ ...S.label, marginBottom: 0 }}>{t("detect.templates")}</label>
-                </div>
-                <div style={S.templateList}>
-                  {detectTemplates.map((tpl) => {
-                    const stat = detectTemplateStats[tpl.id] || { total: 0, red: 0 };
-                    const rate = stat.total ? Math.round((stat.red / stat.total) * 100) : null;
-                    const active = activeDetectTemplateId === tpl.id;
-                    return (
-                      <div
-                        key={tpl.id}
-                        onClick={() => selectDetectTemplate(tpl.id)}
-                        title={tpl.body ? tpl.body.slice(0, 120) : t("detect.emptyTemplate")}
-                        style={{ ...S.templateItem, ...(active ? S.templateItemActive : null) }}
-                      >
-                        <span style={S.templateItemTitle}>{tpl.title}</span>
-                        <span style={S.templateActions}>
-                          <span style={{ fontFamily: mono, fontSize: 10, color: rate === null ? "#52525b" : rate > 0 ? "#fca5a5" : "#86efac", flexShrink: 0 }}>
-                            {rate === null ? "—" : `${rate}%`}
-                          </span>
-                          <button
-                            type="button"
-                            style={S.templateEditBtn}
-                            onClick={(event) => {
-                              event.stopPropagation();
-                              openDetectTemplateEditor(tpl.id);
-                            }}
-                            title={t("template.edit")}
-                          >
-                            ✎
-                          </button>
-                        </span>
-                      </div>
-                    );
-                  })}
-                </div>
-                <p style={{ fontFamily: mono, fontSize: 11, color: "#71717a", marginTop: 10, lineHeight: 1.5 }}>
-                  {t("detect.templateHint")}
-                </p>
-              </aside>
-            </div>
-          </section>
-
+          <DetectionControls {...{DETECT_MODELS,selectedDetectModels,setSelectedDetectModels,normalizeSelectedDetectModels,chatImages,getDetectModel,detectOverview,detectTemplates,detectTemplateStats,activeDetectTemplateId,selectDetectTemplate,openDetectTemplateEditor}} hasAccess={model=>!!getApiKeyForPlatform(apiKeys,model.platform)} />
           {/* 检测触发按钮 */}
           <div style={S.genRow}>
             <button
@@ -4325,6 +4192,7 @@ export default function App() {
               />
             ))}
           </div>
+        </div>
         </div>
         <div style={activePage === "workspace" ? undefined : { display: "none" }}>
         <section ref={composerSectionRef} style={{ marginBottom: 24 }}>

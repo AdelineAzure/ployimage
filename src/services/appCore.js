@@ -4487,7 +4487,11 @@ export async function callChatCompletion(proxyUrl, options = {}) {
   const data = await postJsonWithRetry(
     proxyUrl,
     targetPath || CHAT_API_TARGET_PATH,
-    { model, stream: false, messages },
+    {
+      model, stream: false, messages,
+      ...(options.response_format ? {response_format: options.response_format} : {}),
+      ...(Number.isFinite(options.temperature) ? {temperature: options.temperature} : {}),
+    },
     {
       apiPlatform: platform,
       apiBaseUrl: apiBaseUrl || CHAT_API_BASE_URL,
