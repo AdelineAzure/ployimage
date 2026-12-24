@@ -19,37 +19,97 @@ async function jpeg(dir,name){
     reader.readAsDataURL(file);
   });
 }
-export async function folderBenchmark(root) {
-  const cases=await optional(async()=>jsonFile(await directory(root,'eval','multiview','benchmark'),'results.json'),{cases:[]});
-  const setDir=await optional(()=>directory(root,'eval','sets','mv-all'),null);
-  const set=setDir && await optional(()=>jsonFile(setDir,'set.json'),null);
-  const samples=[];
-  for (const group of set?.groups||[]) {
-    if(!Array.isArray(group.images)||!group.images.length||!group.images.every(n=>/^[^/\\]+\.jpe?g$/i.test(n)))continue;
-    const images=await optional(()=>Promise.all(group.images.map(n=>jpeg(setDir,n))),null);
-    if(images)samples.push({...group,images,pred:{}});
+// Share a snapshot while switching tabs. Explicit refresh and folder changes start fresh.
+const sessions=new WeakMap();
+export function clearMultiCache(root){sessions.delete(root)}
+function session(root){
+  if(!sessions.has(root))sessions.set(root,new Map());
+  return sessions.get(root);
+}
+function once(cache,key,load){
+  if(!cache.has(key)){
+    const work=Promise.resolve().then(load).catch(error=>{cache.delete(key);throw error});
+    cache.set(key,work);
   }
-  return {...cases,samples};
+  return cache.get(key);
+}
+export async function mapLimited(items,limit,fn){
+  const results=new Array(items.length);
+  let index=0;
+  async function worker(){
+    while(index<items.length){
+      const i=index++;
+      results[i]=await fn(items[i],i);
+    }
+  }
+  await Promise.all(Array.from({length:Math.min(items.length,limit)},worker));
+  return results;
+}
+function limitReads(limit){
+  const waiting=[];
+  let active=0;
+  return async read=>{
+    if(active>=limit)await new Promise(resolve=>waiting.push(resolve));
+    else active++;
+    try{return await read()}
+    finally{if(waiting.length)waiting.shift()();else active--}
+  };
+}
+const imageQueue=limitReads(12);
+export function setImage(root,id,name){
+  if(!/^[^/\\]+\.jpe?g$/i.test(name))throw Error('评测集图片名无效');
+  const cache=session(root);
+  return once(cache,'image/'+id+'/'+name,()=>imageQueue(async()=>{
+    const dir=await once(cache,'set/'+id,()=>directory(root,'eval','sets',id));
+    return jpeg(dir,name);
+  }));
+}
+export function folderMetadata(root){
+  return once(session(root),'metadata',()=>optional(async()=>jsonFile(await directory(root,'eval','multiview','benchmark'),'results.json'),{cases:[]}));
+}
+export async function folderBenchmark(root) {
+  const cases=await folderMetadata(root);
+  const sets=await optional(()=>directory(root,'eval','sets'),null);
+  if(!sets)return {...cases,samples:[]};
+  const ids=[];
+  for await(const [name,handle] of sets.entries())if(handle.kind==='directory')ids.push(name);
+  ids.sort((a,b)=>a==='mv-all'?-1:b==='mv-all'?1:a.localeCompare(b));
+  for(const id of ids){
+    const set=await optional(async()=>jsonFile(await sets.getDirectoryHandle(id),'set.json'),null);
+    if(!set?.groups?.length || (set.kind!=='multi'&&id!=='mv-all'))continue;
+    const groups=set.groups.filter(g=>Array.isArray(g?.images)&&g.images.length&&g.images.every(n=>/^[^/\\]+\.jpe?g$/i.test(n)));
+    const samples=await mapLimited(groups,6,async group=>{
+      const images=await optional(()=>Promise.all(group.images.map(n=>setImage(root,id,n))),null);
+      return images && {...group,images,pred:{}};
+    });
+    if(samples.some(Boolean))return {...cases,samples:samples.filter(Boolean)};
+  }
+  return {...cases,samples:[]};
 }
 export function folderReader(root){
-  const cache=new Map();
-  let imagesDir;
+  const cache=session(root);
+  // Legacy runs embed the same JPEG in many JSON documents. Retain a single copy.
+  if(!cache.has('embedded'))cache.set('embedded',new Map());
+  const embedded=cache.get('embedded');
   async function resolve(src){
     if(typeof src!=='string')throw Error('图片引用无效');
-    if(/^data:image\/(jpeg|png|webp);base64,/.test(src))return src;
-    if(!/^[a-f0-9]{64}\.jpg$/.test(src))throw Error('需要本地历史图片');
-    imagesDir??=directory(root,'eval','multiview','images');
-    if(!cache.has(src))cache.set(src,imagesDir.then(dir=>jpeg(dir,src)));
-    return cache.get(src);
-  }
-  return async function read(name){
-    const r=await jsonFile(await directory(root,'eval','multiview','runs'),name);
-    if(!Array.isArray(r.cases))throw Error('缺少评测组');
-    for(const c of r.cases){
-      c.images=await Promise.all(c.images.map(resolve));
+    if(/^data:image\/(jpeg|png|webp);base64,/.test(src)){
+      if(!embedded.has(src))embedded.set(src,src);
+      return embedded.get(src);
     }
+    if(!/^[a-f0-9]{64}\.jpg$/.test(src))throw Error('需要本地历史图片');
+    return once(cache,'shared/'+src,()=>imageQueue(async()=>{
+      const dir=await once(cache,'images',()=>directory(root,'eval','multiview','images'));
+      return jpeg(dir,src);
+    }));
+  }
+  return name=>once(cache,'run/'+name,async()=>{
+    const runs=await once(cache,'runs',()=>directory(root,'eval','multiview','runs'));
+    const r=await jsonFile(runs,name);
+    if(!Array.isArray(r.cases))throw Error('缺少评测组');
+    await mapLimited(r.cases,6,async c=>{c.images=await Promise.all(c.images.map(resolve))});
     return r;
-  };
+  });
 }
 
 // Read-only adapter for browsers opening a local HTML file.

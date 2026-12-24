@@ -1,3 +1,4 @@
+import {mapLimited,setImage} from "../../services/multiFolder.mjs";
 import {prompt as directionPrompt, gemmaProfiles, profileTitles, classifyDirections, loadBenchmark, firstCase, relativeOrient, storedLabel, englishCodes, codes as directionCodes} from '../../views.mjs';
 import {MAX_DETECT_IMAGES_PER_BATCH as maxViews} from '../../config/appConfig';
 import {writeSetImage} from "../../services/evalStore";
@@ -86,29 +87,44 @@ function swapTiles(groups,[i,j],[k,l]){
 }
 
 export default function MultiView({ev,requested,root,runGemma,onResults,reloadLocal}){
- const [db,setDb]=useState(null),[page,tab]=useState('custom'),[error,warn]=useState(''),[history,H]=useState([]),[method,M]=useState('trio'),[prompt,P]=useState(directionPrompt),[batch,B]=useState([]),[record,R]=useState(null),[busy,W]=useState(false),[name,N]=useState(''),[expect,T]=useState(''),[progress,setProgress]=useState('');
+ const [db,setDb]=useState(null),[page,tab]=useState('custom'),[error,warn]=useState(''),[method,M]=useState('trio'),[prompt,P]=useState(directionPrompt),[batch,B]=useState([]),[record,R]=useState(null),[busy,W]=useState(false),[name,N]=useState(''),[expect,T]=useState(''),[progress,setProgress]=useState('');
  const [zoom,Z]=useState(null);
  const stop=useRef(false);const [size,setSize]=useState(4);
  const [title,setTitle]=useState("多视图评测集"),[note,setNote]=useState("");
- async function openSet(s){
-  if(!s){tab("custom");return}
-  W(true);warn("");
-  try{
+ useEffect(()=>{
+  const s=requested?.set;
+  if(!s)return;
+  let live=true;
+  W(true);warn("");setTitle(s.name);
+  async function readImage(f){
+    if(root)return setImage(root,s.id,f);
+    const res=await fetch('/oa/sets/'+s.id+'/'+f);
+    if(!res.ok)throw Error('图片读取失败');
+    const blob=await res.blob();return new Promise((ok,no)=>{const rd=new FileReader();rd.onload=()=>ok(rd.result);rd.onerror=no;rd.readAsDataURL(blob)})
+  }
+  async function openSet(){
    const cases=[];
-   for(const g of s.groups){
-    const images=await Promise.all([...g.images,...(g.alternate&&!root?[g.alternate.image]:[])].map(async f=>{
-     if(root)return ev.readSetImage(s.id,f);
-     const res=await fetch('/oa/sets/'+s.id+'/'+f);
-     if(!res.ok)throw Error('图片读取失败');
-     const blob=await res.blob();return new Promise((ok,no)=>{const rd=new FileReader();rd.onload=()=>ok(rd.result);rd.onerror=no;rd.readAsDataURL(blob)})
-    }));
-    if(images.some(x=>!x.startsWith("data:image/jpeg;base64,")))throw Error("找不到完整的多视图图片");
-    const alt=images.length>g.images.length?{...g.alternate,src:images.pop()}:undefined;cases.push({...g,alternate:undefined,alt,images,pred:{}})
-   }
-   setSize(cases[0]?.images.length||4);B(cases);setTitle(s.name);tab("custom");setNote("");
-  }catch(e){warn(e.message)}finally{W(false)}
- }
- useEffect(()=>{if(requested)openSet(requested.set)},[requested]);
+   try{
+    // Paint the first cards before reading the rest. Keep editing locked until complete.
+    while(live && cases.length<s.groups.length){
+     const slice=s.groups.slice(cases.length,cases.length+(cases.length?24:6));
+     const next=await mapLimited(slice,6,async g=>{
+      const images=await Promise.all(g.images.map(readImage));
+      const alt=g.alternate&&!root?{...g.alternate,src:await readImage(g.alternate.image)}:undefined;
+      if(images.some(x=>!x.startsWith("data:image/jpeg;base64,")))throw Error("找不到完整的多视图图片");
+      return {...g,alternate:undefined,alt,images,pred:{}};
+     });
+     if(!live)return;
+     cases.push(...next);
+     B([...cases]);setProgress('读取评测集 '+cases.length+' / '+s.groups.length+' 组');
+    }
+    if(live)setSize(cases[0]?.images.length||4);
+   }catch(e){if(live){B([]);warn('评测集图片读取失败，请检查文件是否完整。'+e.message)}}
+   finally{if(live){W(false);setProgress('')}}
+  }
+  openSet();
+  return()=>{live=false};
+ },[requested,root]);
  async function saveSet(){
   W(true);warn("");
   try{
@@ -133,21 +149,21 @@ export default function MultiView({ev,requested,root,runGemma,onResults,reloadLo
    setNote("已存入原评测集列表 · "+id)
   }catch(e){warn(e.message)}finally{W(false)}
  }
- async function reload(){
-  if(!root){try{const res=await fetch("/oa/history");if(res.ok)H(await res.json())}catch{}return;}
-  try{const entries=[];for await(const [name,h] of (await dir(root)).entries())if(h.kind==='file'&&name.endsWith('.json'))entries.push(name);H(entries.sort().reverse())}catch(e){if(e.name!=='NotFoundError')warn(e.message)}
- }
+ const [panel, setPanel] = useState('');
  useEffect(()=>{
-   let live=true;stop.current=false;setDb(null);
-   loadBenchmark(root).then(data=>{if(live)setDb(data)}).catch(()=>{if(live)warn('固定样本读取失败')});
-   return()=>{live=false;stop.current=true};
+   stop.current=false;
+   return()=>{stop.current=true};
  },[root]);
- useEffect(()=>{H([]);R(null);reload()},[root]);
+ useEffect(()=>{
+   if(panel!=='add'||db)return;
+   let live=true;
+   loadBenchmark(root).then(data=>{if(live)setDb(data)}).catch(()=>{if(live)warn('固定样本读取失败')});
+   return()=>{live=false};
+ },[root,panel,db]);
  const gemma=method.startsWith('v')||method==='both'||method==='trio'||method==='trio-review';
  const [filter, setFilter] = useState('all');
  const [query, setQuery] = useState('');
  const [menu, setMenu] = useState(null);
- const [panel, setPanel] = useState('');
  const [running, setRunning] = useState(false);
  const results = useRef(null);
  useEffect(() => {
@@ -324,7 +340,7 @@ export default function MultiView({ev,requested,root,runGemma,onResults,reloadLo
              <button type="button" aria-label={'第'+(i+1)+'组第'+(j+1)+'张'} aria-pressed={selected}
                title={selected?'取消选择':'选中后可交换、替换或删除'} className="mv-pick"
                onClick={()=>choose(selected ? null : [i,j])}>
-               {src ? <img src={src} alt={caption}/> : '＋ '+(j+1)}
+               {src ? <img loading="lazy" decoding="async" src={src} alt={caption}/> : '＋ '+(j+1)}
              </button>
              {src && <button className="mv-zoom" aria-label={'放大 '+caption} title="放大查看"
                onClick={()=>Z({src,label:caption})}>
@@ -357,11 +373,11 @@ export default function MultiView({ev,requested,root,runGemma,onResults,reloadLo
      <div className="mv-line mv-title">
        <input aria-label="四图评测集名称" title="点击修改评测集名称" value={title} onChange={e=>setTitle(e.target.value)}/>
        <span>{batch.length} 组 · {total} 张</span>
-       <button disabled={!ready||!title.trim()} onClick={saveSet}>{requested.set?'另存为评测集':'保存评测集'}</button>
+       <button disabled={root?.readOnly||!ready||!title.trim()} onClick={saveSet}>{requested.set?'另存为评测集':'保存评测集'}</button>
        <span className="mv-space"/>
        <button aria-expanded={panel==='add'} onClick={()=>changePanel('add')}>＋ 添加样本</button>
        <button aria-expanded={panel==='settings'} onClick={()=>changePanel('settings')}>评测设置</button>
-       <button className="mv-primary" onClick={start} disabled={!ready||(gemma&&!prompt.trim())}>开始评测 · 全部 {batch.length} 组</button>
+       <button className="mv-primary" onClick={start} disabled={root?.readOnly||!ready||(gemma&&!prompt.trim())}>开始评测 · 全部 {batch.length} 组</button>
      </div>
      <div className="mv-line mv-hint">
        <span>以首图为正，方向可重复。点图片选中，点方向改标注。</span>
@@ -437,7 +453,7 @@ export default function MultiView({ev,requested,root,runGemma,onResults,reloadLo
      </div>
      {!visible.length && (keyword||filter!=='all') && <div className="mv-empty">没有匹配的用例 <button onClick={resetFilters}>清除筛选</button></div>}
    </fieldset>
-   {busy && <div role="status" className="mv-busy">{running ? <button onClick={()=>{stop.current=true}}>本组后停止 {progress}</button> : '正在处理评测集…'}</div>}
+   {busy && <div role="status" className="mv-busy">{running ? <button onClick={()=>{stop.current=true}}>本组后停止 {progress}</button> : progress || '正在处理评测集…'}</div>}
    {error && <p role="alert" className="mv-message">{error} <button onClick={()=>warn('')}>关闭</button></p>}
    {note && !error && <p role="status" className="mv-message">{note}</p>}
  </div>

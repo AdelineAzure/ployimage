@@ -1,3 +1,4 @@
+import { clearMultiCache, selectedRoot } from "./services/multiFolder.mjs";
 import { viewRequest } from "./views.mjs";
 import { DetectionControls } from "./features/chat/DetectionControls";
 import { FourDetect } from "./features/chat/FourDetect";
@@ -521,6 +522,10 @@ export default function App() {
   const [showSettings, setShowSettings] = useState(false);
   const [proxyUrl, setProxyUrl] = useState(DEFAULT_PROXY_URL);
   const [historyDirHandle, setHistoryDirHandle] = useState(null);
+  const [reviewFolder, setReviewFolder] = useState(null);
+  const [folderNotice, setFolderNotice] = useState("");
+  const [folderVersion, setFolderVersion] = useState(0);
+  const reviewInput = useRef(null);
   const [historyDirName, setHistoryDirName] = useState("");
   const [historyFolderMsg, setHistoryFolderMsg] = useState("");
   const [isPickingHistoryFolder, setIsPickingHistoryFolder] = useState(false);
@@ -2699,12 +2704,18 @@ export default function App() {
     // 不回收的话映射表会一直攒着（旧 turn 已经从 state 里扔了，URL 还在）。
     releaseObjectUrls();
     clearInputCache();
-    const apiConfig = await loadApiConfigFromLocalFolder(dirHandle);
+    const [apiConfig, loadedGptAssistConfig, loadedAgentConfig, templatePayload, styleTemplatePayload,
+      loadedTurns, loadedSplitHistory, loadedChat, detectTemplatePayload] = await Promise.all([
+      loadApiConfigFromLocalFolder(dirHandle), loadGptAssistFromLocalFolder(dirHandle),
+      loadAgentSkillFromLocalFolder(dirHandle), loadTemplatesFromLocalFolder(dirHandle),
+      loadStyleTemplatesFromLocalFolder(dirHandle), loadTurnsFromLocalFolder(dirHandle),
+      loadSplitHistoryFromLocalFolder(dirHandle), loadChatFromLocalFolder(dirHandle),
+      loadDetectionTemplatesFromLocalFolder(dirHandle),
+    ]);
     const loadedApiKeys = normalizeApiKeys(apiConfig);
     setApiKeys(loadedApiKeys);
     setDraftApiKeys(loadedApiKeys);
     setApiKeySavedAt(apiConfig.exists ? Date.now() : null);
-    const loadedGptAssistConfig = await loadGptAssistFromLocalFolder(dirHandle);
     setGptAssistPrompt(loadedGptAssistConfig.prompt);
     setDraftGptAssistPrompt(loadedGptAssistConfig.prompt);
     setGptAssistSendPromptText(loadedGptAssistConfig.sendPromptText);
@@ -2714,14 +2725,12 @@ export default function App() {
     setStyleThemeAssistPrompt(loadedGptAssistConfig.styleThemePrompt);
     setDraftStyleThemeAssistPrompt(loadedGptAssistConfig.styleThemePrompt);
     setGptAssistSavedAt(Date.now());
-    const loadedAgentConfig = await loadAgentSkillFromLocalFolder(dirHandle);
     setAgentSkill(loadedAgentConfig.skill);
     setDraftAgentSkill(loadedAgentConfig.skill);
     setAgentPromptCount(loadedAgentConfig.count);
     setDraftAgentPromptCount(loadedAgentConfig.count);
     setAgentSendImage(loadedAgentConfig.sendImage);
     setDraftAgentSendImage(loadedAgentConfig.sendImage);
-    const templatePayload = await loadTemplatesFromLocalFolder(dirHandle);
     if (templatePayload) {
       setTemplates(templatePayload.templates);
       setActiveTemplateId(templatePayload.activeTemplateId);
@@ -2730,7 +2739,6 @@ export default function App() {
       setTemplates(fallbackTemplates);
       setActiveTemplateId(null);
     }
-    const styleTemplatePayload = await loadStyleTemplatesFromLocalFolder(dirHandle);
     if (styleTemplatePayload) {
       setStyleTemplates(styleTemplatePayload.templates);
       setActiveStyleTemplateId(styleTemplatePayload.activeTemplateId || styleTemplatePayload.templates[0]?.id || null);
@@ -2739,10 +2747,6 @@ export default function App() {
       setStyleTemplates(fallbackStyleTemplates);
       setActiveStyleTemplateId(fallbackStyleTemplates[0]?.id || null);
     }
-    const loadedTurns = await loadTurnsFromLocalFolder(dirHandle);
-    const loadedSplitHistory = await loadSplitHistoryFromLocalFolder(dirHandle);
-    const loadedChat = await loadChatFromLocalFolder(dirHandle);
-    const detectTemplatePayload = await loadDetectionTemplatesFromLocalFolder(dirHandle);
     if (detectTemplatePayload) {
       setDetectTemplates(detectTemplatePayload.templates);
       setActiveDetectTemplateId(detectTemplatePayload.activeTemplateId);
@@ -2797,13 +2801,28 @@ export default function App() {
     setIsPickingHistoryFolder(true);
     try {
       const dirHandle = await window.showDirectoryPicker({ mode: "readwrite" });
+      const hasDir = async (parent, name) => {
+        try { return await parent.getDirectoryHandle(name); }
+        catch (err) { if (err.name === "NotFoundError") return null; throw err; }
+      };
+      const evalDir = await hasDir(dirHandle, "eval");
+      if (!evalDir && options.forReview && ["eval","multiview","sets","runs","mv-all","mv-steps"].includes(dirHandle.name)) {
+        setFolderNotice("请选择包含 eval 的上一级文件夹，当前选择的是 " + dirHandle.name);
+        return;
+      }
+      const hasMulti = evalDir && await hasDir(evalDir, "multiview");
       const loaded = await loadHistoryFromFolder(dirHandle);
-      if (!loaded) return;
+      if (!loaded) { setFolderNotice(t("history.folderReadDenied")); return; }
+      setFolderNotice("");
+      setReviewFolder(null);
+      setFourDetect(!!hasMulti);
+      setFolderVersion(v=>v+1);
       setHistoryDirHandle(dirHandle);
       setHistoryDirName(dirHandle.name || "");
     } catch (err) {
       if (String(err?.name || "") === "AbortError") return;
       if (/File picker already active/i.test(String(err?.message || ""))) return;
+      if (source === "manual") setFolderNotice("文件夹读取失败，请重新选择。"+err.message);
       setHistoryFolderMsg(t("history.pickFolderFailed", { error: localizeRuntimeMessage(err?.message || t("common.unknownError"), t) }));
     } finally {
       isPickingHistoryFolderRef.current = false;
@@ -3650,7 +3669,26 @@ export default function App() {
     : t("common.saved");
 
   // 评测：读当前任务文件夹的 eval/，给卡片角标、详情评分面板、Eval tab 用同一份数据。
-  const evalData = useEvalData({ rootHandle: historyDirHandle, turns, apiKeys, proxyUrl: proxyUrl.trim(), t });
+  const evalRoot = reviewFolder || historyDirHandle;
+  const pickEvalFolder = () => folderSupported ? handlePickHistoryFolder({forReview:true}) : reviewInput.current?.click();
+  const folderLabel = reviewFolder ? reviewFolder.name + " · 只读" : historyDirName;
+  const folderHint = isPickingHistoryFolder ? "正在连接任务文件夹…" : folderNotice ||
+    (!evalRoot && location.port!=="5198" ? "查看多视图历史，请先解压并选择包含 eval 的文件夹。" : "");
+  const evalData = useEvalData({ rootHandle: evalRoot, turns, apiKeys, proxyUrl: proxyUrl.trim(), t });
+  const reloadEvalFolder = async () => {
+    if (reviewFolder) { reviewInput.current?.click(); return; }
+    if (isPickingHistoryFolderRef.current) return;
+    isPickingHistoryFolderRef.current = true;
+    setIsPickingHistoryFolder(true);
+    try {
+      if (historyDirHandle && !await loadHistoryFromFolder(historyDirHandle)) throw Error(t("history.folderReadDenied"));
+      if (evalRoot) clearMultiCache(evalRoot);
+      await evalData.reload();
+      setFolderNotice("");
+      setFolderVersion(v=>v+1);
+    } catch (error) { setFolderNotice("重新读取失败。"+error.message); }
+    finally { isPickingHistoryFolderRef.current=false; setIsPickingHistoryFolder(false); }
+  };
   const evalContextValue = useMemo(() => ({
     viewForImageKey: evalData.viewForImageKey,
     setHumanScore: evalData.setHumanScore,
@@ -3944,15 +3982,29 @@ export default function App() {
             {...splitConsoleProps}
           />
         </div>
+        {!folderSupported && <input type="file" hidden multiple webkitdirectory="" data-review-folder="" ref={reviewInput} onChange={e=>{
+          if (!e.target.files.length) return;
+          try {
+            const root = selectedRoot(e.target.files);
+            root.readOnly = true;
+            setReviewFolder(root);
+            setFolderVersion(v=>v+1);
+            setFourDetect(true);
+            setFolderNotice("当前浏览器仅支持只读查看。需要写入时请使用 Chrome 或 Edge。");
+          } catch(error) {setFolderNotice(error.message);}
+          e.target.value="";
+        }}/>}
         {activePage === "eval" && (
           <EvalPage
             onResults={()=>{setFourDetect(true);setActivePage("chat")}}
             runGemma={runFourGemma}
             ev={evalData}
-            folderName={historyDirName}
-            onPickFolder={() => handlePickHistoryFolder({ source: "manual" })}
+            folderName={folderLabel}
+            folderHint={folderHint}
+            connecting={isPickingHistoryFolder}
+            onPickFolder={pickEvalFolder}
             // 重新读取：turn 文件夹也要重读，脚本或其他窗口新写进来的轮次才会出现在看板上。
-            onReload={async () => { if (historyDirHandle) await loadHistoryFromFolder(historyDirHandle); await evalData.reload(); }}
+            onReload={reloadEvalFolder}
             selectedModels={selectedModels}
             comparePrompts={comparePrompts.slice(0, compareCount)}
             singlePrompt={prompt || ""}
@@ -3970,11 +4022,16 @@ export default function App() {
           />
         )}
         <div style={activePage === "chat" ? undefined : { display: "none" }}>
-          <div style={{display:"flex",gap:8,marginBottom:16}}>
+          <div style={{display:"flex",flexWrap:"wrap",alignItems:"center",gap:8,marginBottom:16}}>
             <button type="button" style={{...S.modeTab,...(!fourDetect?S.modeTabActive:{})}} onClick={()=>setFourDetect(false)}>单图 / 文本</button>
             <button type="button" style={{...S.modeTab,...(fourDetect?S.modeTabActive:{})}} onClick={()=>setFourDetect(true)}>多视图检测</button>
+            <span style={{flex:1}}/>
+            <button type="button" style={S.turnActionBtn} disabled={isPickingHistoryFolder} onClick={pickEvalFolder}>{folderLabel || t("eval.pickFolder")}</button>
+            {evalRoot && <button type="button" style={S.turnActionBtn} disabled={isPickingHistoryFolder} onClick={reloadEvalFolder}>{t("eval.reload")}</button>}
           </div>
-          {activePage==="chat" && fourDetect && <FourDetect runGemma={runFourGemma} root={historyDirHandle} />}
+          {folderHint && <p role="status" style={{fontSize:13,color:"#d4d4d8"}}>{folderHint}</p>}
+          {evalRoot && !folderHint && !fourDetect && !chatMessages.length && <p style={{fontSize:13,color:"#a1a1aa"}}>此文件夹没有单图或文本检测记录。查看多视图历史，请选择「多视图检测」并确认当前文件夹里有 eval。</p>}
+          {activePage==="chat" && fourDetect && <FourDetect key={folderVersion} runGemma={runFourGemma} root={evalRoot} />}
           <div hidden={fourDetect}>
           {/* 输入区：左侧检测指令输入框（复用 workspace 输入框样式），右侧检测模版面板 */}
           <section style={{ marginBottom: 24 }}>

@@ -77,13 +77,12 @@ function SetsView({ ev, t, openMulti, requested, closeMulti, runGemma, onResults
   useEffect(() => {
     let cancelled = false;
     (async () => {
-      if (!active) return;
-      const next = {};
-      for (const c of active.cases) next[c.id] = await ev.readSetImage(active.id, c.image);
+      if (!active || requested) return;
+      const next = Object.fromEntries(await Promise.all(active.cases.map(async c=>[c.id,await ev.readSetImage(active.id,c.image)])));
       if (!cancelled) setThumbs(next);
     })();
     return () => { cancelled = true; };
-  }, [active?.id, active?.cases?.length]);
+  }, [active, requested]);
 
   const createSet = async () => {
     const used = new Set(ev.sets.map((s) => s.id));
@@ -128,7 +127,7 @@ function SetsView({ ev, t, openMulti, requested, closeMulti, runGemma, onResults
         {[...ev.sets,...localSets].filter(s=>s.kind==="multi").map(s=><button type="button" key={s.id} style={btn(requested?.set?.id===s.id)} onClick={()=>{if(requested?.set?.id!==s.id)openMulti(s)}}>{s.name} · {s.groups.length} 组</button>)}
         {ev.sets.length < MAX_EVAL_SETS && <button type="button" style={btn()} onClick={()=>openMulti(null)}>＋ 多视图评测集</button>}
         {ev.sets.length < MAX_EVAL_SETS && (
-   <button type="button" disabled={!ev.rootHandle} onClick={()=>{closeMulti();createSet()}} style={{ ...btn(), border: "1px dashed rgba(255,255,255,0.2)" }}>+ {t("eval.newSet")}</button>
+   <button type="button" disabled={!ev.rootHandle || ev.rootHandle.readOnly} onClick={()=>{closeMulti();createSet()}} style={{ ...btn(), border: "1px dashed rgba(255,255,255,0.2)" }}>+ {t("eval.newSet")}</button>
  )}
       </div>
 
@@ -244,12 +243,12 @@ return (
 
 // ─── 看板 ───
 // 一个看板 = 一个提示词（同一段提示词文本）。看板里：评测集按行，模型按列。
-function MultiViewBoard({root}) {
+function MultiViewBoard({root,hasSets}) {
   const [local,setLocal]=useState(false);
   const canSwitch=root && location.port==='5198';
-  const {db,runs,rows,msg,rate}=useMultiHistory(canSwitch && local ? null : root);
+  const {db,runs,rows,msg,rate,loadingText}=useMultiHistory(canSwitch && local ? null : root,!!root?.readOnly,false);
   const view=useRoundSelection(rows);
-  if(root && !local && runs && !rows.length && !msg && !canSwitch)return null;
+  if(root && !local && runs && !rows.length && !msg && !canSwitch)return hasSets ? <p>此文件夹已有多视图评测集，暂未找到历史记录。请检查 eval/multiview/runs。</p> : null;
   return <div className="four-detect mc-board">
     <div style={{display:'flex',alignItems:'baseline',gap:12}}>
       <h3>多视图评测</h3>
@@ -264,7 +263,7 @@ function MultiViewBoard({root}) {
         <Trend view={view}/>
       </details>}
       {(rows.length>0 || !canSwitch || local) && <MultiComparison view={view} rate={rate}/>}
-    </> : !msg && <p>读取多视图记录…</p>}
+    </> : !msg && <p role="status">{loadingText}</p>}
   </div>;
 }
 
@@ -589,17 +588,22 @@ function RunBar({ ev, t, selectedModels, comparePrompts, singlePrompt, onStartRu
   );
 }
 
-export function EvalPage({ onResults, runGemma, ev, folderName, onPickFolder, onReload, selectedModels, comparePrompts, singlePrompt, onStartRun, onOpenImage }) {
+export function EvalPage({ folderHint, connecting, onResults, runGemma, ev, folderName, onPickFolder, onReload, selectedModels, comparePrompts, singlePrompt, onStartRun, onOpenImage }) {
   const { t } = useI18n();
   const [view, setView] = useState("sets");
   const [reloading, setReloading] = useState(false);
   const [boardVersion, refreshBoard] = useState(0);
   useEffect(() => { if (ev.criteriaEditorSetId) setView("sets"); }, [ev.criteriaEditorSetId]);
-  const [requested,request]=useState(null);
   const [localSets,ls]=useState([]);
+  const [selection,request]=useState(null);
+  const autoSet=ev.sets.length && ev.sets.every(s=>s.kind==="multi") ? ev.sets[0] : null;
+  const selected=selection?.root===ev.rootHandle ? selection : null;
+  const choices=ev.rootHandle ? ev.sets : localSets;
+  const activeSet=selected ? choices.find(s=>s.id===selected.set?.id) : autoSet;
+  const requested=useMemo(()=>activeSet || (selected && !selected.set) ? {set:activeSet,key:(selected?.key||activeSet.id)+"-"+boardVersion} : null,[selected,activeSet,boardVersion]);
   const reloadLocal=()=>{if(!ev.rootHandle&&location.port==='5198')fetch('/oa/sets').then(r=>r.json()).then(ls).catch(()=>ls([]))};
   useEffect(()=>{request(null);ls([]);reloadLocal()},[ev.rootHandle]);
-  function openMulti(set){request({set,key:crypto.randomUUID()})}
+  function openMulti(set){request({set,root:ev.rootHandle,key:crypto.randomUUID()})}
   return (
     <div style={{ display: "grid", gap: 14 }}>
       <div style={{ display: "flex", gap: 6, alignItems: "center", flexWrap: "wrap" }}>
@@ -607,11 +611,13 @@ export function EvalPage({ onResults, runGemma, ev, folderName, onPickFolder, on
    <button key={k} type="button" style={btn(view === k)} onClick={() => setView(k)}>{label}</button>
         ))}
         <span style={{ flex: 1 }} />
- <button type="button" style={btn()} onClick={onPickFolder}>{folderName || t("eval.pickFolder")}</button>
- <button type="button" style={btn()} disabled={reloading} onClick={async () => { setReloading(true); try { reloadLocal();await (onReload || ev.reload)(); refreshBoard(n=>n+1); } finally { setReloading(false); } }}>{ev.loading || reloading ? "…" : t("eval.reload")}</button>
+ <button type="button" style={btn()} disabled={connecting} onClick={onPickFolder}>{folderName || t("eval.pickFolder")}</button>
+ <button type="button" style={btn()} disabled={reloading || connecting || ev.loading} onClick={async () => { setReloading(true); try { reloadLocal();await (onReload || ev.reload)(); refreshBoard(n=>n+1); } finally { setReloading(false); } }}>{ev.loading || reloading ? "…" : t("eval.reload")}</button>
       </div>
+      {folderHint && <div role="status" style={{fontSize:13,color:"#d4d4d8"}}>{folderHint}</div>}
       {!!ev.message && <div style={{ fontFamily: mono, fontSize: 11, color: GOLD }}>{ev.message}</div>}
-      {view === "sets" && (
+      {view === "sets" && ev.loading && !ev.sets.length && <div role="status">正在读取评测集目录…</div>}
+      {view === "sets" && !(ev.loading && !ev.sets.length) && (
         <>
    <SetsView ev={ev} t={t} openMulti={openMulti} requested={requested} closeMulti={()=>request(null)} runGemma={runGemma} onResults={onResults} localSets={localSets} reloadLocal={reloadLocal} />
           {!requested && ev.sets.some(s=>s.kind!=="multi") && <RunBar ev={{...ev,sets:ev.sets.filter(s=>s.kind!=="multi")}} t={t} selectedModels={selectedModels} comparePrompts={comparePrompts} singlePrompt={singlePrompt} onStartRun={onStartRun} folderName={folderName} />}
@@ -620,7 +626,7 @@ export function EvalPage({ onResults, runGemma, ev, folderName, onPickFolder, on
 
       {view === "board" && <>
         {(location.port==='5198'||ev.rootHandle||ev.sets.some(s=>s.kind==='multi')) &&
-          <MultiViewBoard key={boardVersion} root={ev.rootHandle}/>}
+          <MultiViewBoard key={boardVersion} root={ev.rootHandle} hasSets={ev.sets.some(s=>s.kind==="multi")}/>}
         {(ev.allEntries.length>0 || (location.port!=='5198'&&!ev.sets.some(s=>s.kind==='multi'))) &&
           <BoardView ev={ev} t={t} onOpenImage={onOpenImage}/>}
       </>}

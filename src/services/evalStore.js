@@ -51,8 +51,10 @@ export async function loadEvalSets(rootHandle) {
     const raw = await readJson(handle, "set.json");
     // 没写 set.json 的文件夹也认：用文件夹里的图片当用例，标准留空等你填。
     const images = [];
-    for await (const [fn, fh] of handle.entries()) {
-      if (fh.kind === "file" && /\.(png|jpe?g|webp)$/i.test(fn)) images.push(fn);
+    if (raw?.kind !== "multi") {
+      for await (const [fn, fh] of handle.entries()) {
+        if (fh.kind === "file" && /\.(png|jpe?g|webp)$/i.test(fn)) images.push(fn);
+      }
     }
     images.sort();
     const base = raw || { name, criteria: [], cases: images.map((fn) => ({ id: fn.replace(/\.[^.]+$/, ""), image: fn })) };

@@ -1,4 +1,4 @@
-import {folderReader} from '../../services/multiFolder.mjs';
+import {folderReader,folderMetadata,mapLimited} from '../../services/multiFolder.mjs';
 import {prompt as directionPrompt, gemmaProfiles, profileTitles, loadBenchmark, firstCase, codes as directionCodes, englishCodes} from '../../views.mjs';
 import {MAX_DETECT_IMAGES_PER_BATCH as maxViews} from '../../config/appConfig';
 import React,{useState,useEffect,useMemo} from 'react';
@@ -88,10 +88,12 @@ async function loadImages(c){
  }))
 }
 // Detection and evaluation share data and ratings, with separate presentations.
-export function useMultiHistory(root,readOnly=false){
+export function useMultiHistory(root,readOnly=false,withSamples=true){
  const read=useMemo(()=>root && folderReader(root),[root]);
  const [db,D]=useState(null),[files,H]=useState(null),[msg,E]=useState('');
  const [runs,setRuns]=useState(null);
+ const [progress,setProgress]=useState(0);
+ const loadingText=files?.length?'正在读取多视图记录 '+progress+' / '+files.length:'读取多视图记录…';
  const [marks,setMarks]=useState(()=>{
   if(readOnly)return {};
   try{return JSON.parse(localStorage.getItem('poly.four.ratings')||'{}')}catch{return {}}
@@ -105,13 +107,16 @@ export function useMultiHistory(root,readOnly=false){
  useEffect(()=>{
   if(!files)return;
   let live=true;
-  (async()=>{const loaded=[];for(const file of files){
+  let count=0;
+  setProgress(0);
+  mapLimited(files,root?3:1,async file=>{
     if(!live)return;
     try{
      const rec=root?await read(file):await (await fetch('/oa/history/'+encodeURIComponent(file))).json();
-     if(live&&rec.cases?.length&&known(rec.method))loaded.push({...rec,file})
-    }catch{if(live)E('无法读取 '+file)}
-  }if(live)setRuns(loaded)})();
+     if(rec.cases?.length&&known(rec.method))return {...rec,file};
+    }catch{if(live)E('无法读取 '+file+'，请检查文件是否完整。')}
+    finally{if(live)setProgress(++count)}
+  }).then(loaded=>{if(live)setRuns(loaded.filter(Boolean))});
   return()=>{live=false}
  },[files,root,read]);
  useEffect(()=>{
@@ -121,11 +126,11 @@ export function useMultiHistory(root,readOnly=false){
     E('请先连接包含 eval 的历史文件夹。');
     return;
   }
-  loadBenchmark(root).then(d=>{if(ok)D(d)}).catch(()=>{
+  (root&&!withSamples?folderMetadata(root):loadBenchmark(root)).then(d=>{if(ok)D(d)}).catch(()=>{
     if(ok){D({cases:[],samples:[]});E('未读到固定样本，按历史记录内的标注显示。')}
   });
   return()=>{ok=false};
- },[root]);
+ },[root,withSamples]);
  useEffect(()=>{let ok=true;H(null);setRuns(null);(async()=>{try{
   let names=[];
   if(root){for await(const [n,h] of (await dir(root)).entries())if(h.kind==='file'&&n.endsWith('.json'))names.push(n)}
@@ -146,7 +151,25 @@ export function useMultiHistory(root,readOnly=false){
  }),[db,runs,marks]);
  const rows=useMemo(()=>compareRows(records),[records]);
  const complete=useMemo(()=>rows.filter(fullRound),[rows]);
- return {db,runs,setRuns,records,rows,complete,msg,E,rate,read};
+ return {db,runs,setRuns,records,rows,complete,msg,E,rate:readOnly?undefined:rate,read,loadingText};
+}
+
+// Keep each scroll target mounted so clicking an early round skips intervening cards.
+function HistoryRow({id,columns,children}){
+ const ref=React.useRef(null);
+ const [visible,show]=useState(()=>typeof IntersectionObserver==='undefined');
+ useEffect(()=>{
+  if(visible)return;
+  const observer=new IntersectionObserver(entries=>{
+   if(entries.some(entry=>entry.isIntersecting))show(true);
+  },{rootMargin:'420px 0px'});
+  observer.observe(ref.current);
+  return()=>observer.disconnect();
+ },[visible]);
+ return <div ref={ref} id={id} className={columns>1?'fd-compare':undefined}
+   style={{'--fd-columns':columns,minHeight:visible?undefined:420}}>
+   {visible?children:null}
+ </div>;
 }
 
 export function DetectionHistory({rows,complete,rate,loadRun}){
@@ -155,8 +178,7 @@ export function DetectionHistory({rows,complete,rate,loadRun}){
    const run=anchor(row);
    const index=complete.indexOf(row);
    const seq=index>=0 ? complete.length-index : row.length===1?'单测':'未完成';
-   return <div id={'fd-run-'+run.id} key={run.id} className={row.length>1?'fd-compare':undefined}
-     style={{'--fd-columns':row.length}}>
+   return <HistoryRow id={'fd-run-'+run.id} key={run.id} columns={row.length}>
     {row.map(rec=>{
      const origin=recordSource(rec);
      const method=rec.shortTitle?.replace(/^(Small|Large|Gemma) · /,'');
@@ -164,7 +186,7 @@ export function DetectionHistory({rows,complete,rate,loadRun}){
      return <ChatMessageCard key={rec.id} record={{...rec,paired:row.length>1,seq,templateTitle}}
        onRateItem={rate} onReuse={loadRun}/>;
     })}
-   </div>
+   </HistoryRow>
   })}
  </div>
 }
@@ -172,12 +194,14 @@ export function DetectionHistory({rows,complete,rate,loadRun}){
 export function FourDetect({runGemma,root}){
  const [largeMode,setLargeMode]=useState('large-geometry'),[gemmaMode,setGemmaMode]=useState('vfirst');
  const [set,A]=useState('extra'),[key,K]=useState('c25'),[chosen,C]=useState(['small','large','gemma']),[small,F]=useState('small-geometry'),[busy,W]=useState(false),[user,U]=useState(null),[prev,R]=useState(null);
- const {db,runs,setRuns,records,rows,complete,msg,E,rate,read}=useMultiHistory(root);
+ const {db,runs,setRuns,records,rows,complete,msg,E,rate,read,loadingText}=useMultiHistory(root,!!root?.readOnly);
  const prompt=useUndoRedoText(directionPrompt);
- if(!db)return <p>{msg||'读取四图检测结果…'}</p>;
- const cases=set==='upload'?[user]:set==='history'?prev.cases.map(x=>corrected(db,x)):db.samples.filter(c=>c.split===set).map(({viewOrder,...c})=>({...c,images:c.images||viewOrder.map(i=>'/oa/cases/'+c.name+'/'+i+'.jpg')}));
- if(!cases?.length && db.samples.length)cases.push(db.samples.find(c=>c.images)||{...db.samples[0],images:db.samples[0].viewOrder.map(i=>'/oa/cases/'+db.samples[0].name+'/'+i+'.jpg')});
- if(!cases?.length)return <div className="four-detect"><p>{msg||'此文件夹没有固定样本，可查看已有历史。'}</p>
+ if(!root && !['5198','5173'].includes(location.port))return <p style={{fontSize:13,color:'#a1a1aa'}}>连接后可查看各轮正确率、原图和三模型输出。无需配置 API。</p>;
+ if(!db)return <p role="status">{msg||loadingText}</p>;
+ const hasSplit=db.samples.some(x=>x.split===set);
+ const cases=set==='upload'?[user]:set==='history'?prev.cases.map(x=>corrected(db,x)):db.samples.filter(c=>!hasSplit||c.split===set).map(({viewOrder,...c})=>({...c,images:c.images||viewOrder.map(i=>'/oa/cases/'+c.name+'/'+i+'.jpg')}));
+
+ if(!cases?.length)return <div className="four-detect"><p>{msg||(!runs?loadingText:rows.length?'此文件夹没有固定样本，可查看已有历史。':'没有多视图记录。请连接包含 eval 的历史文件夹。')}</p>
   {runs && <DetectionHistory rows={rows} complete={complete} rate={rate}/>}</div>;
  const c=firstCase(cases.find(x=>x.name===key)||cases[0]);
  const ids=chosen.map(id=>id==='small'?small:id==='large'?largeMode:gemmaMode);
@@ -197,7 +221,7 @@ export function FourDetect({runGemma,root}){
   if(link)file=link.inputFile;
   if(!file)return;
   try{
-   const rec=root?await read(file):await (await fetch('/oa/history/'+encodeURIComponent(file))).json();
+   const rec=root?{...await read(file)}:await (await fetch('/oa/history/'+encodeURIComponent(file))).json();
    if(!rec.cases?.length||!known(rec.method))throw Error('未找到有效结果');
    if(link)Object.assign(rec,{method:link.method,prompt:link.prompt});
    R({...rec,file});A('history');K('');E('');
@@ -242,7 +266,7 @@ export function FourDetect({runGemma,root}){
  <div style={{display:"grid",gridTemplateColumns:"minmax(0,1fr) min(25%,180px)",gap:16}}><div><div style={S.promptHead}><label style={S.label}>检测指令 · {hasGemma?'Gemma 4 26B-A4B':'Orient Anything'}</label>
  {hasGemma&&<button style={S.turnActionBtn} onClick={()=>prompt.resetText(selectedPrompt||'')}>{gemmaProfiles[gemmaMode]?'恢复模板提示词':'恢复通用提示词'}</button>}</div>
  {hasGemma?<TokenPromptInput value={prompt.value} onChange={v=>prompt.setText(v)} onKeyDown={prompt.handleKeyDown} rows={4} placeholder="检测指令…"/>:<p style={S.turnPromptCard}>{ids.map(id=>rules[id]).join(' ')}</p>}
- </div><div>图片（{c.images.length} 张）<div style={{display:'grid',gridTemplateColumns:'1fr 1fr',gap:4,maxHeight:180,overflowY:'auto'}}>{c.images.map((src,i)=><img key={i} src={src} title={c.sources[i]} style={{width:'100%',height:54,objectFit:'contain'}}/>)}</div></div></div>
+ </div><div>图片（{c.images.length} 张）<div style={{display:'grid',gridTemplateColumns:'1fr 1fr',gap:4,maxHeight:180,overflowY:'auto'}}>{c.images.map((src,i)=><img key={i} src={src} title={c.sources?.[i]} style={{width:'100%',height:54,objectFit:'contain'}}/>)}</div></div></div>
  <p>{hasGemma&&prompt.value!==selectedPrompt?'提示词已修改，以下历史结果仍对应原指令。':'首图固定为正，其余方向相对首图判断，允许重复。'} {hasGemma&&chosen.length>1&&' · Orient 仅输入图片，不使用提示词。'}</p>
  <DetectionControls DETECT_MODELS={models} selectedDetectModels={chosen} setSelectedDetectModels={C} normalizeSelectedDetectModels={v=>v} chatImages={[]} getDetectModel={id=>models.find(x=>x.id===id)} detectOverview={{all}} detectTemplates={templates} detectTemplateStats={byId} activeDetectTemplateId={hasGemma?gemmaMode:ids[0]} selectDetectTemplate={select} hasAccess={()=>true} hint="按实际记录统计，回放与重复引用不累加" footer={'模板百分比为历史错误率。当前方案为 '+ids.map(id=>titles[id]).join(' ＋ ')+'。切换模板不影响历史记录。'} readOnly={busy}>
   <RoundAccuracy rows={complete}/>
@@ -252,9 +276,9 @@ export function FourDetect({runGemma,root}){
   <select aria-label="检测用例" value={c.name} onChange={e=>{K(e.target.value);E('')}}>{cases.map(x=><option key={x.name} value={x.name}>{x.name} · {firstCase(x).category}</option>)}</select>
   <label style={{...S.turnActionBtn,cursor:'pointer'}}>＋ 上传图片（最多 {maxViews} 张）<input hidden type="file" accept="image/png,image/jpeg,image/webp" multiple onChange={upload}/></label>
  <strong>{c.name} · {c.category}</strong><span>预期　{expected(c)}</span>
- <button style={{...S.genBtn,padding:'8px 14px',marginLeft:'auto'}} disabled={busy||!runs||!ids.length||(hasGemma&&!prompt.value.trim())} onClick={run}>{busy?'检测中…':'检测当前 '+c.images.length+' 张'}</button></div>
+ <button style={{...S.genBtn,padding:'8px 14px',marginLeft:'auto'}} disabled={root?.readOnly||busy||!runs||!ids.length||(hasGemma&&!prompt.value.trim())} onClick={run}>{busy?'检测中…':'检测当前 '+c.images.length+' 张'}</button></div>
  <p>{hasGemma?'点击检测将通过当前代理发送本组缩略图和检测指令至 Lumina。':'仅在本机运行。'} {msg}</p>
  </fieldset>
- {runs ? <DetectionHistory rows={rows} complete={complete} rate={rate} loadRun={loadRun}/> : <p>读取多视图记录…</p>}
+ {runs ? <DetectionHistory rows={rows} complete={complete} rate={rate} loadRun={loadRun}/> : <p role="status">{loadingText}</p>}
  </div>
 }

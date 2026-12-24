@@ -34,20 +34,23 @@ export function useEvalData({ rootHandle, turns, apiKeys, proxyUrl, t }) {
   const saveTimer = useRef(null);
   const abortRef = useRef(null);
 
+  const revision = useRef(0);
   const reload = useCallback(async () => {
-    if (!rootHandle) { setSets([]); setScores({}); setTagging(null); return; }
+    const current = ++revision.current;
+    if (!rootHandle) { setLoading(false); setSets([]); setScores({}); setTagging(null); return; }
     setLoading(true);
     try {
       const [nextSets, nextScores, nextTagging] = await Promise.all([loadEvalSets(rootHandle), loadScores(rootHandle), loadTagging(rootHandle)]);
+      if (revision.current !== current) return;
       setSets(nextSets);
       setScores(nextScores);
       setTagging(nextTagging);
     } finally {
-      setLoading(false);
+      if (revision.current === current) setLoading(false);
     }
   }, [rootHandle]);
 
-  useEffect(() => { reload(); }, [reload]);
+  useEffect(() => { setSets([]); setScores({}); setTagging(null); reload(); }, [reload]);
 
   // 分数改动后延迟写盘，连续点改分不会每下都写一次。
   const persistScores = useCallback((next) => {
